@@ -2,6 +2,7 @@ package socketnet
 
 import (
 	"context"
+	"math/bits"
 	"net"
 	"net/netip"
 	"strconv"
@@ -97,7 +98,27 @@ func (c *UDPConn) TryReceive(buf []byte) (n int, from netip.AddrPort, err error)
 func socketSendTo(fd int, buf []byte, flags int, addr socketAddress) error {
 	buffer := windows.WSABuf{Len: uint32(min(len(buf), 1<<31-1)), Buf: unsafe.SliceData(buf)}
 	var sent uint32
-	err := windows.WSASendto(windows.Handle(fd), &buffer, 1, &sent, uint32(flags), addr, nil, nil)
+	// Use a full sockaddr buffer so the pointer passed to WSASendTo is valid
+	// under checkptr, even when the address itself uses the smaller IPv4 type.
+	var storage windows.RawSockaddrAny
+	var raw *windows.RawSockaddrAny
+	var size int32
+	switch address := addr.(type) {
+	case nil:
+	case *windows.SockaddrInet4:
+		*(*windows.RawSockaddrInet4)(unsafe.Pointer(&storage)) = windows.RawSockaddrInet4{
+			Family: windows.AF_INET, Port: bits.ReverseBytes16(uint16(address.Port)), Addr: address.Addr,
+		}
+		raw, size = &storage, int32(unsafe.Sizeof(windows.RawSockaddrInet4{}))
+	case *windows.SockaddrInet6:
+		*(*windows.RawSockaddrInet6)(unsafe.Pointer(&storage)) = windows.RawSockaddrInet6{
+			Family: windows.AF_INET6, Port: bits.ReverseBytes16(uint16(address.Port)), Addr: address.Addr, Scope_id: address.ZoneId,
+		}
+		raw, size = &storage, int32(unsafe.Sizeof(windows.RawSockaddrInet6{}))
+	default:
+		return syscall.EAFNOSUPPORT
+	}
+	err := windows.WSASendTo(windows.Handle(fd), &buffer, 1, &sent, uint32(flags), raw, size, nil, nil)
 	if err != nil {
 		return normalizeWinsock(err)
 	}
