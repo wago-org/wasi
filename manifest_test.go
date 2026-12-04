@@ -50,7 +50,7 @@ func TestManifestMatchesEveryCatalogDefinition(t *testing.T) {
 	if manifest.Schema != "https://wago.sh/v1/schema.json" {
 		t.Fatalf("manifest schema = %q", manifest.Schema)
 	}
-	if !reflect.DeepEqual(manifest.Plugins, map[string]string{component.PluginID: "^0.1.0"}) {
+	if !reflect.DeepEqual(manifest.Plugins, map[string]string{component.PluginID: "^0.1.7"}) {
 		t.Fatalf("manifest dependencies = %v", manifest.Plugins)
 	}
 

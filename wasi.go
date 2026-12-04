@@ -43,7 +43,7 @@ func Definition() wago.PluginDefinition {
 	return wago.PluginDefinition{
 		ID:          ID,
 		Name:        "WASI",
-		Version:     "0.3.1",
+		Version:     "0.3.2",
 		Description: "Experimental bundle of WASI Preview 1, Preview 2 and Preview 3 command hosts.",
 		Stability:   wago.Experimental,
 		Compatibility: wago.Compatibility{

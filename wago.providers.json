@@ -6,7 +6,7 @@
       "definition": {
         "id": "github.com/wago-org/wasi",
         "name": "WASI",
-        "version": "0.3.1",
+        "version": "0.3.2",
         "description": "Experimental bundle of WASI Preview 1, Preview 2 and Preview 3 command hosts.",
         "stability": "experimental",
         "compatibility": {
@@ -45,14 +45,14 @@
           }
         ]
       },
-      "definitionDigest": "sha256:c20c53c4d6b06fe79965d980f021a1a25ad26714abd63b3d6a927a7ea1401358"
+      "definitionDigest": "sha256:fa0b72ccbf585e9dd18b8a9327286f88ae5cb4c00b91686e7106ad6bcca5997b"
     },
     {
       "importPath": "github.com/wago-org/wasi/register",
       "definition": {
         "id": "github.com/wago-org/wasi/p1",
         "name": "WASI Preview 1",
-        "version": "0.3.1",
+        "version": "0.3.2",
         "description": "Preview 1 for core WebAssembly modules.",
         "stability": "experimental",
         "compatibility": {
@@ -193,14 +193,14 @@
           "type": "object"
         }
       },
-      "definitionDigest": "sha256:6a8d78bd6bcb7ca38a70b39917aef1b7f75d285eb84f2e828487215ee4eb9e9f"
+      "definitionDigest": "sha256:47751afce07ebaa9de57b23305cb9b355248c197a1462ce224d1ed88b90465fc"
     },
     {
       "importPath": "github.com/wago-org/wasi/register",
       "definition": {
         "id": "github.com/wago-org/wasi/p2",
         "name": "WASI Preview 2",
-        "version": "0.3.1",
+        "version": "0.3.2",
         "description": "Experimental WASI 0.2 command host with fail-closed networking.",
         "stability": "experimental",
         "compatibility": {
@@ -227,7 +227,7 @@
         "requires": [
           {
             "id": "github.com/wago-org/component-model",
-            "version": "^0.1.0"
+            "version": "^0.1.7"
           }
         ],
         "authorities": [
@@ -377,14 +377,14 @@
           }
         ]
       },
-      "definitionDigest": "sha256:da5f10e1c303cb3a4693df37db0ab13842e003d49eb3d8db595936262aea97db"
+      "definitionDigest": "sha256:4a5120662f078118f3ee1fc4a55bb8fbb4cad768c296f7a86850094de4ade2f9"
     },
     {
       "importPath": "github.com/wago-org/wasi/register",
       "definition": {
         "id": "github.com/wago-org/wasi/p3",
         "name": "WASI Preview 3",
-        "version": "0.3.1",
+        "version": "0.3.2",
         "description": "Experimental WASI 0.3 commands with native async streams and clocks.",
         "stability": "experimental",
         "compatibility": {
@@ -411,7 +411,7 @@
         "requires": [
           {
             "id": "github.com/wago-org/component-model",
-            "version": "^0.1.0"
+            "version": "^0.1.7"
           }
         ],
         "authorities": [
@@ -561,7 +561,7 @@
           }
         ]
       },
-      "definitionDigest": "sha256:4701a69690c34c1a4da470a8ad7dc88d2ca47eca4e0c47ffd826bc44989912fa"
+      "definitionDigest": "sha256:7bc9ddad7b86a13fb3dc42ea70b049058c9d121e4f1e15cc2ce12bced0d962c3"
     }
   ]
 }

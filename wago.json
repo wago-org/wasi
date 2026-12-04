@@ -2,7 +2,7 @@
   "$schema": "https://wago.sh/v1/schema.json",
   "package": {
     "module": "github.com/wago-org/wasi",
-    "version": "0.3.1",
+    "version": "0.3.2",
     "name": "WASI",
     "description": "Experimental bundle of WASI Preview 1, Preview 2 and Preview 3 command hosts.",
     "stability": "experimental",
@@ -44,6 +44,6 @@
     ]
   },
   "plugins": {
-    "github.com/wago-org/component-model": "^0.1.0"
+    "github.com/wago-org/component-model": "^0.1.7"
   }
 }
