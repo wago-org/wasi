@@ -3,7 +3,6 @@
 package p2
 
 import (
-	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -43,11 +42,7 @@ func TestSetTimesUnderPathFlagsOnUnixSocket(t *testing.T) {
 	}
 	defer os.RemoveAll(root)
 	socket := filepath.Join(root, "socket")
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
+	bindUnixSocketFixture(t, socket)
 	base, err := openPreopenDirectory(root, true)
 	if err != nil {
 		t.Fatal(err)

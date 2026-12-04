@@ -1,8 +1,12 @@
 package p2
 
 import (
+	"context"
+	"os"
 	"sync"
 	"testing"
+
+	component "github.com/wago-org/component-model"
 )
 
 func TestNetworkHandlesBoundedAndReclaimed(t *testing.T) {
@@ -44,5 +48,41 @@ func TestNetworkHandleLimitConcurrent(t *testing.T) {
 	}
 	if successes != 1 {
 		t.Fatalf("concurrent network acquisitions = %d successes, want 1", successes)
+	}
+}
+
+func TestSocketHandlePairRollsBackOnSecondAllocationFailure(t *testing.T) {
+	wasm, err := os.ReadFile("testdata/tcp.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	err = WithInstance(ctx, rt, wasm, Config{}, func(in *component.Instance) error {
+		fs := &filesystemState{resources: in.Resources(), limits: Limits{MaxStreams: 2}}
+		if err := fs.resources.SetLimit(1); err != nil {
+			return err
+		}
+		if handles, ok := fs.addSocketStreams(nil); ok || len(handles) != 0 {
+			t.Fatalf("allocating two TCP streams with one free handle returned %v, %t", handles, ok)
+		}
+		if len(fs.streams) != 0 {
+			t.Fatalf("failed allocation left %d stream representations", len(fs.streams))
+		}
+		if err := fs.resources.SetLimit(2); err != nil {
+			return err
+		}
+		handles, ok := fs.addSocketStreams(nil)
+		if !ok || len(handles) != 2 || handles[0] == uint32(0) || handles[1] == uint32(0) {
+			t.Fatalf("retrying TCP stream pair allocation returned %v, %t", handles, ok)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

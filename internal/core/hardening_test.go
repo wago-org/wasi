@@ -258,8 +258,16 @@ func TestStopInterruptsPendingPoll(t *testing.T) {
 // Wait until the second binding is blocked in stateFor behind the poll. A
 // goroutine stack provides the ordering without timing assumptions or a test
 // hook in the production host-call path.
-func waitForQueuedFSCall(t *testing.T) {
+func waitForQueuedFSCall(t *testing.T, queuedDone <-chan struct{}) {
 	t.Helper()
+	if runtime.Compiler == "tinygo" {
+		select {
+		case <-queuedDone:
+			t.Fatal("second binding returned instead of queuing behind the poll")
+		case <-time.After(20 * time.Millisecond):
+			return
+		}
+	}
 	deadline := time.Now().Add(time.Second)
 	buf := make([]byte, 64<<10)
 	for time.Now().Before(deadline) {
@@ -314,7 +322,7 @@ func TestCloseInterruptsPendingPollWithQueuedBinding(t *testing.T) {
 				invokeTestBinding(e, queuedBinding, testModule{make([]byte, 512)}, []uint64{0, 128}, make([]uint64, 1))
 				close(queuedDone)
 			}()
-			waitForQueuedFSCall(t)
+			waitForQueuedFSCall(t, queuedDone)
 			closeDone := make(chan struct{})
 			go func() {
 				if instanceOnly {

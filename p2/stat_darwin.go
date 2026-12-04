@@ -6,13 +6,16 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"runtime"
 	"syscall"
 	"time"
-	"unsafe"
 
+	"github.com/wago-org/wasi/internal/filetimes"
 	sysunix "golang.org/x/sys/unix"
 )
+
+func setFileTimes(f *os.File, atime, mtime time.Time) error {
+	return filetimes.SetFile(f, atime, mtime)
+}
 
 // Darwin metadata uses fstatat rather than a metadata file handle.
 const metadataHandleFlag = 0
@@ -32,7 +35,7 @@ type darwinMetadataInfo struct {
 
 func statMetadataLeaf(dir *os.File, name string) (os.FileInfo, error) {
 	var st sysunix.Stat_t
-	if err := sysunix.Fstatat(int(dir.Fd()), name, &st, sysunix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := platformFstatat(int(dir.Fd()), name, &st, sysunix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return nil, err
 	}
 	fileName := name
@@ -94,28 +97,3 @@ func hostStat(info fs.FileInfo) (nlink uint64, atime, mtime, ctime time.Time, de
 	}
 	return 1, mtime, mtime, mtime, 0, 0
 }
-
-func setFileTimes(f *os.File, atime, mtime time.Time) error {
-	at, err := sysunix.TimeToTimespec(atime)
-	if err != nil {
-		return hostFS.EOVERFLOW
-	}
-	mt, err := sysunix.TimeToTimespec(mtime)
-	if err != nil {
-		return hostFS.EOVERFLOW
-	}
-	// Darwin's futimens uses fsetattrlist. Attribute order follows the bitmap:
-	// modification time precedes access time, each a native 64-bit timespec.
-	attrs := sysunix.Attrlist{Bitmapcount: sysunix.ATTR_BIT_MAP_COUNT,
-		Commonattr: sysunix.ATTR_CMN_MODTIME | sysunix.ATTR_CMN_ACCTIME}
-	times := [2]sysunix.Timespec{mt, at}
-	_, _, errno := syscall.Syscall6(sysunix.SYS_FSETATTRLIST, f.Fd(),
-		uintptr(unsafe.Pointer(&attrs)), uintptr(unsafe.Pointer(&times[0])),
-		unsafe.Sizeof(times), 0, 0)
-	runtime.KeepAlive(f)
-	if errno != 0 {
-		return errno
-	}
-	return nil
-}
-func syncFileData(f *os.File) error { return sysunix.Fsync(int(f.Fd())) }

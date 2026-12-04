@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/wago-org/wasi/internal/fileio"
 	"golang.org/x/sys/unix"
 )
 
@@ -269,14 +270,25 @@ func symlinkAt(target string, parent *os.File, name string) error {
 }
 
 func linkAtFollow(oldDirectory *fdEntry, oldName string, newParent *os.File, newLeaf string) uint64 {
-	// Preview 1 permits implementations to reject link-time symlink following.
-	// Refusing it avoids Linux AT_EMPTY_PATH's CAP_DAC_READ_SEARCH requirement
-	// and the unsafe /proc/self/fd fallback on hosts without procfs.
-	return wasiEInval
+	source, code := openAt(oldDirectory, oldName, unix.O_PATH, 0)
+	if code != wasiOK {
+		return code
+	}
+	defer source.Close()
+	// The fallback walk can pin a leaf symlink if it replaced a regular file
+	// between readlinkat and the final O_PATH|O_NOFOLLOW open.
+	var info unix.Stat_t
+	if err := unix.Fstat(int(source.Fd()), &info); err != nil {
+		return errno(err)
+	}
+	if info.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return wasiELoop
+	}
+	return errno(fileio.LinkFileAt(source, newParent, newLeaf))
 }
 
 func allocateFile(file *os.File, offset, length int64) error {
 	return unix.Fallocate(int(file.Fd()), 0, offset, length)
 }
 
-func setFileSize(file *os.File, size int64) error { return file.Truncate(size) }
+func setFileSize(file *os.File, size int64) error { return fileio.Truncate(file, size) }

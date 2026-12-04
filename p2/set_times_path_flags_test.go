@@ -132,14 +132,14 @@ func TestSetTimesUnderPathFlagsNoChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := time.Date(2011, time.December, 13, 14, 15, 16, 123456000, time.UTC)
-	if err := os.Chtimes(file, want, want); err != nil {
-		t.Fatal(err)
-	}
 	base, err := openPreopenDirectory(root, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer base.Close()
+	if err := setTimesUnderPathFlags(base, "file", 0, timestampForTest(want), timestampForTest(want), time.Now); err != nil {
+		t.Fatal(err)
+	}
 	before, err := os.Stat(file)
 	if err != nil {
 		t.Fatal(err)
@@ -175,6 +175,11 @@ func TestSetTimesUnderPathFlagsTraversesIntermediateLinks(t *testing.T) {
 	if err := hostFS.Symlinkat("directory", int(base.Fd()), "dirlink"); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := os.Remove(filepath.Join(root, "dirlink")); err != nil && !os.IsNotExist(err) {
+			t.Error(err)
+		}
+	})
 	want := time.Date(2012, time.January, 14, 15, 16, 17, 0, time.UTC)
 	for _, name := range []string{"dirlink/file", "dirlink/"} {
 		if err := setTimesUnderPathFlags(base, name, 0, timestampForTest(want), timestampForTest(want), time.Now); err != nil {

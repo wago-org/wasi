@@ -3,6 +3,7 @@ package p2
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -27,15 +28,28 @@ func timestampDescriptorForTest(t *testing.T, directory bool) *os.File {
 
 // Establish the host's range and resolution using a separate native path.
 // Go's os.Chtimes and Filetime.Nanoseconds also overflow after 2262.
-func requireNativeTimestampControl(t *testing.T, file *os.File, access, modification time.Time) {
+func supportsNativeTimestamp(t *testing.T, file *os.File, access, modification time.Time) bool {
 	t.Helper()
 	if err := nativeTimestampControl(file, access, modification); err != nil {
-		t.Skipf("native timestamp control unsupported: %v", err)
+		skipTimestampCase(t, "native timestamp control unsupported: %v", err)
+		return false
 	}
 	at, mt := nativeTimestampRead(t, file)
 	if !at.Equal(access) || !mt.Equal(modification) {
-		t.Skipf("host range/resolution: native access/modification = %v/%v, requested %v/%v", at, mt, access, modification)
+		skipTimestampCase(t, "host range/resolution: native access/modification = %v/%v, requested %v/%v", at, mt, access, modification)
+		return false
 	}
+	return true
+}
+
+func skipTimestampCase(t *testing.T, format string, args ...any) {
+	t.Helper()
+	// TinyGo marks SkipNow as a failure because it lacks runtime.Goexit.
+	if runtime.Compiler == "tinygo" {
+		t.Logf("skipped: "+format, args...)
+		return
+	}
+	t.Skipf(format, args...)
 }
 
 func TestDescriptorTimesPreservePrecisionAndRange(t *testing.T) {
@@ -53,7 +67,9 @@ func TestDescriptorTimesPreservePrecisionAndRange(t *testing.T) {
 			}
 			t.Run(tc.name+"/"+kind, func(t *testing.T) {
 				file := timestampDescriptorForTest(t, directory)
-				requireNativeTimestampControl(t, file, tc.at, tc.mt)
+				if !supportsNativeTimestamp(t, file, tc.at, tc.mt) {
+					return
+				}
 				initial := time.Date(2000, 1, 2, 3, 4, 5, 0, time.UTC)
 				if err := nativeTimestampControl(file, initial, initial); err != nil {
 					t.Fatal(err)
@@ -79,7 +95,9 @@ func TestDescriptorTimesNoChangePreservesFutureField(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			file := timestampDescriptorForTest(t, false)
 			future := time.Date(2300, 1, 2, 3, 4, 5, 123456700, time.UTC)
-			requireNativeTimestampControl(t, file, future, future)
+			if !supportsNativeTimestamp(t, file, future, future) {
+				return
+			}
 			if !changeAccess {
 				// Some hosts update access time while querying descriptor type.
 				// Establish that a stat can preserve it before testing no-change.
@@ -88,7 +106,8 @@ func TestDescriptorTimesNoChangePreservesFutureField(t *testing.T) {
 				}
 				at, _ := nativeTimestampRead(t, file)
 				if !at.Equal(future) {
-					t.Skipf("host stat updates access time to %v", at)
+					skipTimestampCase(t, "host stat updates access time to %v", at)
+					return
 				}
 			}
 			want := time.Date(2008, 9, 10, 11, 12, 13, 765432100, time.UTC)

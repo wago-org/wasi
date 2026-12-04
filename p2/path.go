@@ -8,12 +8,22 @@ import (
 	"strings"
 )
 
+func validateRelativePath(name string) error {
+	if strings.IndexByte(name, 0) >= 0 {
+		return hostFS.EINVAL
+	}
+	if path.IsAbs(name) {
+		return hostFS.EPERM
+	}
+	return nil
+}
+
 func openUnderPathFlags(dir *os.File, name string, flags int, mode, pathFlags uint32) (*os.File, error) {
 	if pathFlags&^uint32(1) != 0 {
 		return nil, hostFS.EINVAL
 	}
-	if strings.IndexByte(name, 0) >= 0 || path.IsAbs(name) {
-		return nil, hostFS.EPERM
+	if err := validateRelativePath(name); err != nil {
+		return nil, err
 	}
 	if name == "" {
 		name = "."

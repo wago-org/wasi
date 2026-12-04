@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"syscall"
 
+	"github.com/wago-org/wasi/internal/fileio"
 	"github.com/wago-org/wasi/internal/winfs"
 	"golang.org/x/sys/windows"
 )
@@ -156,7 +157,7 @@ func openWindowsP2At(root windows.Handle, name string, flags int, directory, noF
 		}
 	}
 	if flags&os.O_TRUNC != 0 {
-		if err := f.Truncate(0); err != nil {
+		if err := fileio.Truncate(f, 0); err != nil {
 			_ = f.Close()
 			return nil, err
 		}

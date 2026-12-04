@@ -8,11 +8,15 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"testing"
 	"time"
 )
 
 func TestPollClosedHostFDIsNotConfusedWithReusedFD(t *testing.T) {
+	if runtime.Compiler == "tinygo" {
+		t.Skip("TinyGo cannot spawn the watchdog subprocess required for reused-descriptor polling")
+	}
 	const child = "WASI_POLL_REUSED_FD_CHILD"
 	if os.Getenv(child) != "1" {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

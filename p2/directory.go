@@ -9,23 +9,29 @@ import (
 )
 
 func (d *directoryStream) readEntry(maxNameBytes uint64) []component.Value {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	name, kind, readErr := readDirectoryEntry(d, maxNameBytes)
+	name, kind, readErr := d.nextEntry(maxNameBytes)
 	if readErr != nil {
 		if errors.Is(readErr, io.EOF) {
 			return ok(nil)
 		}
 		return fsFailure(readErr)
 	}
-	if name == "" {
-		return ok(nil)
-	}
-	if uint64(len(name)) > maxNameBytes {
-		return fsFailure(hostFS.ENAMETOOLONG)
-	}
-	if !utf8.ValidString(name) {
-		return fsFailure(hostFS.EILSEQ)
-	}
 	return ok([]component.Value{kind, name})
+}
+
+func (d *directoryStream) nextEntry(maxNameBytes uint64) (string, uint32, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	name, kind, err := readDirectoryEntry(d, maxNameBytes)
+	switch {
+	case err != nil:
+		return "", 0, err
+	case name == "":
+		return "", 0, io.EOF
+	case uint64(len(name)) > maxNameBytes:
+		return "", 0, hostFS.ENAMETOOLONG
+	case !utf8.ValidString(name):
+		return "", 0, hostFS.EILSEQ
+	}
+	return name, kind, nil
 }

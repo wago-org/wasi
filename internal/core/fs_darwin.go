@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/wago-org/wasi/internal/fileio"
+	"github.com/wago-org/wasi/internal/filetimes"
 	"golang.org/x/sys/unix"
 )
 
@@ -35,6 +37,11 @@ func openAt(d *fdEntry, name string, flags int, mode uint32) (*os.File, uint64) 
 // before macOS 15 and older kernels silently ignore its numeric flag, so a
 // descriptor walk is required to preserve confinement on macOS 14.
 func openAtDarwin(d *fdEntry, name string, flags int, mode uint32, symlinks int) (*os.File, uint64) {
+	return walkAtDarwin(d, name, flags, mode, symlinks, nil)
+}
+
+// visitLeaf, when present, operates on a pinned parent and a no-follow leaf.
+func walkAtDarwin(d *fdEntry, name string, flags int, mode uint32, symlinks int, visitLeaf func(*os.File, string) uint64) (*os.File, uint64) {
 	if symlinks > 40 {
 		return nil, wasiELoop
 	}
@@ -52,7 +59,7 @@ func openAtDarwin(d *fdEntry, name string, flags int, mode uint32, symlinks int)
 			_ = parent.Close()
 		}
 	}()
-	rootFD, err := unix.Dup(int(d.file.Fd()))
+	rootFD, err := darwinDup(int(d.file.Fd()))
 	if err != nil {
 		return nil, errno(err)
 	}
@@ -93,33 +100,47 @@ func openAtDarwin(d *fdEntry, name string, flags int, mode uint32, symlinks int)
 				openFlags |= unix.O_NOFOLLOW
 			}
 		}
-		fd, openErr := unix.Openat(int(current.Fd()), part, openFlags, openMode)
-		if openErr == nil {
-			next := os.NewFile(uintptr(fd), part)
-			if last {
-				_ = current.Close()
-				current = nil
-				return next, wasiOK
+		var target string
+		if last && visitLeaf != nil {
+			link, isSymlink, code := darwinReadlink(current, part)
+			if code != wasiOK {
+				return nil, code
 			}
-			if retainParents {
-				parents = append(parents, current)
-			} else {
-				_ = current.Close()
+			if !isSymlink {
+				return nil, visitLeaf(current, part)
 			}
-			current = next
-			resolved = append(resolved, part)
-			continue
-		}
+			target = link
+		} else {
+			fd, openErr := darwinOpenat(int(current.Fd()), part, openFlags, openMode)
+			if openErr == nil {
+				next := os.NewFile(uintptr(fd), part)
+				if last {
+					_ = current.Close()
+					current = nil
+					return next, wasiOK
+				}
+				if retainParents {
+					parents = append(parents, current)
+				} else {
+					_ = current.Close()
+				}
+				current = next
+				resolved = append(resolved, part)
+				continue
+			}
 
-		target, isSymlink, linkCode := darwinReadlink(current, part)
-		if linkCode != wasiOK {
-			return nil, linkCode
-		}
-		if !isSymlink {
-			return nil, capabilityErr(openErr)
-		}
-		if last && flags&(unix.O_NOFOLLOW|unix.O_SYMLINK) != 0 {
-			return nil, errno(openErr)
+			var isSymlink bool
+			var linkCode uint64
+			target, isSymlink, linkCode = darwinReadlink(current, part)
+			if linkCode != wasiOK {
+				return nil, linkCode
+			}
+			if !isSymlink {
+				return nil, capabilityErr(openErr)
+			}
+			if last && flags&(unix.O_NOFOLLOW|unix.O_SYMLINK) != 0 {
+				return nil, errno(openErr)
+			}
 		}
 		remaining := parts[i+1:]
 		resolvedName, code := darwinResolveLink(resolved, target, remaining)
@@ -132,9 +153,12 @@ func openAtDarwin(d *fdEntry, name string, flags int, mode uint32, symlinks int)
 			_ = parent.Close()
 		}
 		parents = nil
-		return openAtDarwin(d, resolvedName, flags, mode, symlinks+1)
+		return walkAtDarwin(d, resolvedName, flags, mode, symlinks+1, visitLeaf)
 	}
-	fd, err := unix.Openat(int(current.Fd()), ".", flags|unix.O_CLOEXEC|unix.O_NOFOLLOW, mode)
+	if visitLeaf != nil {
+		return nil, visitLeaf(current, ".")
+	}
+	fd, err := darwinOpenat(int(current.Fd()), ".", flags|unix.O_CLOEXEC|unix.O_NOFOLLOW, mode)
 	if err != nil {
 		return nil, capabilityErr(err)
 	}
@@ -143,7 +167,7 @@ func openAtDarwin(d *fdEntry, name string, flags int, mode uint32, symlinks int)
 
 func darwinReadlink(parent *os.File, name string) (string, bool, uint64) {
 	buf := make([]byte, 4096)
-	n, err := unix.Readlinkat(int(parent.Fd()), name, buf)
+	n, err := darwinReadlinkat(int(parent.Fd()), name, buf)
 	if err != nil {
 		if err == syscall.EINVAL {
 			return "", false, wasiOK
@@ -205,20 +229,21 @@ func hostAccessTime(info os.FileInfo) time.Time {
 }
 
 func setFileTimes(file *os.File, times []time.Time) error {
-	timevals := []unix.Timeval{
-		unix.NsecToTimeval(times[0].UnixNano()),
-		unix.NsecToTimeval(times[1].UnixNano()),
-	}
-	return unix.Futimes(int(file.Fd()), timevals)
+	return filetimes.SetFile(file, times[0], times[1])
 }
 
 func setPathTimes(parent *os.File, leaf string, times []time.Time, noFollow bool) error {
-	flags := 0
+	flags := unix.O_EVTONLY | unix.O_CLOEXEC
 	if noFollow {
-		flags = unix.AT_SYMLINK_NOFOLLOW
+		flags |= unix.O_SYMLINK
 	}
-	values := []unix.Timespec{unix.NsecToTimespec(times[0].UnixNano()), unix.NsecToTimespec(times[1].UnixNano())}
-	return unix.UtimesNanoAt(int(parent.Fd()), leaf, values, flags)
+	fd, err := darwinOpenat(int(parent.Fd()), leaf, flags, 0)
+	if err != nil {
+		return err
+	}
+	file := os.NewFile(uintptr(fd), leaf)
+	defer file.Close()
+	return setFileTimes(file, times)
 }
 
 func hostInode(info os.FileInfo) uint64 {
@@ -229,7 +254,7 @@ func hostInode(info os.FileInfo) uint64 {
 }
 
 func setHostFileFlags(_ *fdEntry, file *os.File, flags uint16) error {
-	current, err := unix.FcntlInt(file.Fd(), unix.F_GETFL, 0)
+	current, err := darwinFcntlInt(file.Fd(), unix.F_GETFL, 0)
 	if err != nil {
 		return err
 	}
@@ -240,7 +265,7 @@ func setHostFileFlags(_ *fdEntry, file *os.File, flags uint16) error {
 	if flags&4 != 0 {
 		current |= unix.O_NONBLOCK
 	}
-	_, err = unix.FcntlInt(file.Fd(), unix.F_SETFL, current)
+	_, err = darwinFcntlInt(file.Fd(), unix.F_SETFL, current)
 	return err
 }
 
@@ -250,7 +275,7 @@ func appendWriteAt(file *os.File, b []byte, offset int64) (int, error) {
 
 func writeFileAt(file *os.File, b []byte, offset int64) (int, error) {
 	for {
-		n, err := unix.Pwrite(int(file.Fd()), b, offset)
+		n, err := darwinPwrite(int(file.Fd()), b, offset)
 		if err != unix.EINTR {
 			return n, err
 		}
@@ -258,15 +283,15 @@ func writeFileAt(file *os.File, b []byte, offset int64) (int, error) {
 }
 
 func makeDirectoryAt(parent *os.File, name string, mode uint32) error {
-	return unix.Mkdirat(int(parent.Fd()), name, mode)
+	return darwinMkdirat(int(parent.Fd()), name, mode)
 }
 
 func linkAt(oldParent *os.File, oldName string, newParent *os.File, newName string) error {
-	return unix.Linkat(int(oldParent.Fd()), oldName, int(newParent.Fd()), newName, 0)
+	return darwinLinkat(int(oldParent.Fd()), oldName, int(newParent.Fd()), newName, 0)
 }
 
 func readlinkAt(parent *os.File, name string, buf []byte) (int, error) {
-	return unix.Readlinkat(int(parent.Fd()), name, buf)
+	return darwinReadlinkat(int(parent.Fd()), name, buf)
 }
 
 func removeAt(parent *os.File, name string, directory bool) error {
@@ -274,14 +299,14 @@ func removeAt(parent *os.File, name string, directory bool) error {
 	if directory {
 		flags = unix.AT_REMOVEDIR
 	}
-	return unix.Unlinkat(int(parent.Fd()), name, flags)
+	return darwinUnlinkat(int(parent.Fd()), name, flags)
 }
 
 func renameAt(oldParent *os.File, oldName string, newParent *os.File, newName string) uint64 {
 	if strings.HasSuffix(oldName, "/") || strings.HasSuffix(newName, "/") {
-		return renameTrailingAtDarwin(int(oldParent.Fd()), oldName, int(newParent.Fd()), newName, unix.RenameatxNp)
+		return renameTrailingAtDarwin(int(oldParent.Fd()), oldName, int(newParent.Fd()), newName, darwinRenameatxNp)
 	}
-	err := unix.Renameat(int(oldParent.Fd()), oldName, int(newParent.Fd()), newName)
+	err := darwinRenameat(int(oldParent.Fd()), oldName, int(newParent.Fd()), newName)
 	// renameat(2) permits EEXIST for a non-empty target directory, but WASI expects ENOTEMPTY.
 	if err == unix.EEXIST {
 		return wasiENotempty
@@ -314,13 +339,24 @@ func renameTrailingAtDarwin(oldFD int, oldName string, newFD int, newName string
 }
 
 func symlinkAt(target string, parent *os.File, name string) error {
-	return unix.Symlinkat(target, int(parent.Fd()), name)
+	return darwinSymlinkat(target, int(parent.Fd()), name)
 }
 
-func linkAtFollow(_ *fdEntry, _ string, _ *os.File, _ string) uint64 {
-	// Darwin has no AT_EMPTY_PATH equivalent for linking an already resolved
-	// descriptor. Reject rather than reintroduce a path race after validation.
-	return wasiENotsup
+func linkAtFollow(oldDir *fdEntry, oldName string, newParent *os.File, newLeaf string) uint64 {
+	err := fileio.LinkAtBeneath(darwinLinkat, oldDir.file, oldName, newParent, newLeaf)
+	if err == unix.EINVAL || err == unix.ENOTSUP {
+		// Older kernels reject AT_RESOLVE_BENEATH on linkat. Resolve the
+		// source with pinned directory handles and use a no-follow linkat.
+		// A racing replacement cannot make this final syscall follow a link.
+		_, code := walkAtDarwin(oldDir, oldName, unix.O_RDONLY, 0, 0, func(parent *os.File, leaf string) uint64 {
+			return errno(linkAt(parent, leaf, newParent, newLeaf))
+		})
+		return code
+	}
+	if err == fileio.DarwinErrNotCapable {
+		return wasiENotcapable
+	}
+	return errno(err)
 }
 
 func allocateFile(file *os.File, offset, length int64) error {
@@ -329,14 +365,14 @@ func allocateFile(file *os.File, offset, length int64) error {
 	}
 	end := offset + length
 	var info unix.Stat_t
-	if err := unix.Fstat(int(file.Fd()), &info); err != nil {
+	if err := darwinFstat(int(file.Fd()), &info); err != nil {
 		return err
 	}
 	if info.Mode&unix.S_IFMT != unix.S_IFREG {
 		store := unix.Fstore_t{Flags: unix.F_ALLOCATEALL, Posmode: unix.F_PEOFPOSMODE, Length: end}
-		return unix.FcntlFstore(file.Fd(), unix.F_PREALLOCATE, &store)
+		return darwinFcntlFstore(file.Fd(), unix.F_PREALLOCATE, &store)
 	}
-	flags, err := unix.FcntlInt(file.Fd(), unix.F_GETFL, 0)
+	flags, err := darwinFcntlInt(file.Fd(), unix.F_GETFL, 0)
 	if err != nil {
 		return err
 	}
@@ -358,12 +394,12 @@ func allocateFile(file *os.File, offset, length int64) error {
 		// F_PEOFPOSMODE requires offset zero and adds Length to physical EOF.
 		// Request only the missing capacity, so repeated calls do not grow it.
 		store := unix.Fstore_t{Flags: unix.F_ALLOCATEALL, Posmode: unix.F_PEOFPOSMODE, Length: end - allocated}
-		if err := unix.FcntlFstore(file.Fd(), unix.F_PREALLOCATE, &store); err != nil {
+		if err := darwinFcntlFstore(file.Fd(), unix.F_PREALLOCATE, &store); err != nil {
 			return err
 		}
 	}
 	if info.Size < end {
-		return file.Truncate(end)
+		return setFileSize(file, end)
 	}
 	return nil
 }
@@ -381,13 +417,13 @@ func requireDarwinBacking(file *os.File, offset, end, size int64) error {
 		existingEnd = size
 	}
 	fd := int(file.Fd())
-	original, err := unix.Seek(fd, 0, unix.SEEK_CUR)
+	original, err := darwinSeek(fd, 0, unix.SEEK_CUR)
 	if err != nil {
 		return err
 	}
-	hole, queryErr := unix.Seek(fd, offset, unix.SEEK_HOLE)
+	hole, queryErr := darwinSeek(fd, offset, unix.SEEK_HOLE)
 	// Both successful and failed queries must leave the caller's offset intact.
-	if _, err := unix.Seek(fd, original, unix.SEEK_SET); err != nil {
+	if _, err := darwinSeek(fd, original, unix.SEEK_SET); err != nil {
 		return err
 	}
 	if queryErr != nil {
@@ -404,4 +440,4 @@ func requireDarwinBacking(file *os.File, offset, end, size int64) error {
 	return nil
 }
 
-func setFileSize(file *os.File, size int64) error { return file.Truncate(size) }
+func setFileSize(file *os.File, size int64) error { return fileio.Truncate(file, size) }

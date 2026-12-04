@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -20,6 +21,7 @@ import (
 	component "github.com/wago-org/component-model"
 	"github.com/wago-org/wago"
 	wagoplugin "github.com/wago-org/wago/plugin"
+	"github.com/wago-org/wago/plugin/command"
 	"github.com/wago-org/wasi/p2"
 )
 
@@ -34,6 +36,46 @@ var rustFilesystem []byte
 
 //go:embed testdata/rust_sockets.component.wasm
 var rustSockets []byte
+
+//go:embed testdata/lookup.wasm
+var lookupComponent []byte
+
+func TestComponentResolvesNamesWithExplicitResolver(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	exercise := func(cfg p2.Config, want uint32) {
+		t.Helper()
+		err := p2.WithInstance(ctx, rt, lookupComponent, cfg, func(in *component.Instance) error {
+			got, err := in.Invoke(ctx, "exercise")
+			if err == nil && (len(got) != 1 || got[0] != want) {
+				t.Errorf("exercise returned %v, want %d", got, want)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	exercise(p2.Config{}, 1)
+	exercise(p2.Config{LookupIP: func(ctx context.Context, name string) ([]netip.Addr, error) {
+		if name != "xn--mnchen-3ya.example" {
+			return nil, fmt.Errorf("invalid resolver input %q", name)
+		}
+		timer := time.NewTimer(20 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+			return []netip.Addr{netip.MustParseAddr("::ffff:192.0.2.9")}, nil
+		}
+	}}, 0)
+}
 
 type pluginFunc func(*wago.Registrar) error
 
@@ -153,7 +195,7 @@ func TestRustWASIP2CommandRunsOnWago(t *testing.T) {
 }
 
 func TestRunRejectsLimitsAboveHardCaps(t *testing.T) {
-	err := p2.Run(context.Background(), rejectingComponentService{}, nil, p2.Config{
+	err := p2.Run(context.Background(), rejectingComponentService{}, rustSmoke, p2.Config{
 		Limits: p2.Limits{MaxPollInputs: 65537},
 	})
 	if err == nil || !strings.Contains(err.Error(), "MaxPollInputs exceeds 65536") {
@@ -203,6 +245,15 @@ func TestRustWASIP2DefaultEnvironmentDoesNotInheritHost(t *testing.T) {
 	}
 }
 
+func absoluteTestMount(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func TestRustWASIP2FilesystemUsesOnlyMountedDirectory(t *testing.T) {
 	var ref *wagoplugin.Ref[component.Service]
 	providers := []wago.PluginProvider{component.Provider(), componentConsumer(&ref)}
@@ -212,7 +263,7 @@ func TestRustWASIP2FilesystemUsesOnlyMountedDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dir := t.TempDir()
+	dir := absoluteTestMount(t)
 	if err := os.WriteFile(dir+"/input.txt", []byte("hello filesystem\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +275,7 @@ func TestRustWASIP2FilesystemUsesOnlyMountedDirectory(t *testing.T) {
 		})
 	})
 	if err != nil {
-		t.Fatalf("run Rust filesystem component: %v\nstdout=%q", err, stdout.String())
+		t.Fatalf("run Rust filesystem component with %q: %v\nstdout=%q", dir, err, stdout.String())
 	}
 	if got, want := stdout.String(), "input=hello filesystem;entries=input.txt,output.txt\n"; got != want {
 		t.Fatalf("stdout = %q, want %q", got, want)
@@ -247,7 +298,7 @@ func TestRustWASIP2ReadOnlyMountRejectsMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dir := t.TempDir()
+	dir := absoluteTestMount(t)
 	if err := os.WriteFile(dir+"/input.txt", []byte("readable\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -277,12 +328,12 @@ func TestRustWASIP2FilesystemRejectsSymlinkEscape(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mount := t.TempDir()
+	mount := absoluteTestMount(t)
 	outside := t.TempDir() + "/outside.txt"
 	if err := os.WriteFile(outside, []byte("outside\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, mount+"/input.txt"); err != nil {
+	if err := testFileSymlink(outside, mount+"/input.txt"); err != nil {
 		t.Fatal(err)
 	}
 	err := ref.With(func(service component.Service) error {
@@ -434,7 +485,7 @@ func TestRustWASIP2HostTrapReturnsAnError(t *testing.T) {
 
 func TestDefinitionAndConfigAreStrict(t *testing.T) {
 	d := p2.Definition()
-	if d.ID != p2.ID || !reflect.DeepEqual(d.Provides, []wago.ContractSpec{p2.Contract.Spec()}) {
+	if d.ID != p2.ID || !reflect.DeepEqual(d.Provides, []wago.ContractSpec{p2.Contract.Spec(), command.Contract.Spec()}) {
 		t.Fatalf("definition = %#v", d)
 	}
 	if got := d.Requires; len(got) != 1 || got[0].ID != component.PluginID {

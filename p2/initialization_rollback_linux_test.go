@@ -40,9 +40,9 @@ func TestP2RunInitializationFailureClosesPreopen(t *testing.T) {
 		}
 		before := countMountHandles()
 		err := ref.With(func(service component.Service) error {
-			return p2.Run(context.Background(), service, initializationFailureComponent, p2.Config{
+			return p2.WithInstance(context.Background(), service, initializationFailureComponent, p2.Config{
 				Mounts: []p2.Preopen{{GuestPath: "/data", HostPath: root, Read: true}},
-			})
+			}, func(*component.Instance) error { return nil })
 		})
 		if err == nil || !strings.Contains(err.Error(), "unreachable") {
 			t.Fatalf("initialization error = %v, want fixture setup failure", err)

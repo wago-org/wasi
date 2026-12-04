@@ -3,7 +3,6 @@
 package p2
 
 import (
-	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -30,11 +29,7 @@ func TestDarwinMetadataCanStatUnixSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(root)
-	listener, err := net.Listen("unix", filepath.Join(root, "socket"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
+	bindUnixSocketFixture(t, filepath.Join(root, "socket"))
 	testDarwinMetadata(t, root, "socket", os.ModeSocket)
 }
 

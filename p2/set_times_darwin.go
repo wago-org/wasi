@@ -31,7 +31,7 @@ func platformSetTimesUnderPathFlags(dir *os.File, name string, follow bool, acce
 		times := [2]unix.Timespec{atime, mtime}
 		// The walker has resolved the target through the pinned parent. Never
 		// follow this leaf again when applying the timestamp mutation.
-		return info, unix.UtimesNanoAt(int(parent.Fd()), leaf, times[:], unix.AT_SYMLINK_NOFOLLOW)
+		return info, platformUtimesNanoAt(int(parent.Fd()), leaf, times[:], unix.AT_SYMLINK_NOFOLLOW)
 	})
 	return err
 }

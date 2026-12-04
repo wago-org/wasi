@@ -10,18 +10,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
+	"net/http"
+	"net/netip"
 	"path"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	component "github.com/wago-org/component-model"
 	wago "github.com/wago-org/wago"
 	wagoplugin "github.com/wago-org/wago/plugin"
+	"github.com/wago-org/wago/plugin/command"
+	"github.com/wago-org/wasi/internal/commandconfig"
+	"github.com/wago-org/wasi/internal/wasiiface"
 )
 
 const (
@@ -54,9 +58,6 @@ const (
 	ifaceStdin       = "wasi:cli/stdin@0.2.0"
 	ifaceStdout      = "wasi:cli/stdout@0.2.0"
 	ifaceStderr      = "wasi:cli/stderr@0.2.0"
-	ifaceTermStdin   = "wasi:cli/terminal-stdin@0.2.0"
-	ifaceTermStdout  = "wasi:cli/terminal-stdout@0.2.0"
-	ifaceTermStderr  = "wasi:cli/terminal-stderr@0.2.0"
 	ifaceStreams     = "wasi:io/streams@0.2.0"
 	ifacePoll        = "wasi:io/poll@0.2.0"
 	ifacePreopens    = "wasi:filesystem/preopens@0.2.0"
@@ -69,30 +70,42 @@ const (
 )
 
 // Config supplies one command component's ambient Preview 2 values. Filesystem
-// access is limited to explicitly configured preopens. Socket APIs fail with
-// access-denied until a networking capability is added.
+// access is limited to explicitly configured preopens.
 type Config struct {
 	Stdin          InputStream
 	Stdout, Stderr OutputStream
 	// Args is the complete argument vector, including argv[0].
 	Args, Env []string
-	WallClock func() time.Time
-	Random    io.Reader
+	// InitialCWD is an optional guest path interpreted by the guest.
+	InitialCWD string
+	WallClock  func() time.Time
+	// Timezone is the location presented through wasi:clocks/timezone.
+	Timezone *time.Location
+	Random   io.Reader
+	// LookupIP enables DNS resolution. A nil callback denies all lookups.
+	LookupIP func(context.Context, string) ([]netip.Addr, error)
+	// SocketPolicy selectively grants TCP and UDP access. Nil denies guest sockets.
+	SocketPolicy SocketPolicy
+	// HTTPTransport enables outbound HTTP. A nil transport denies requests.
+	HTTPTransport http.RoundTripper
 	// Mounts is the rights-aware preopen configuration. No rights are implied.
 	// GuestPath and HostPath must be clean absolute paths.
 	Mounts []Preopen
 	Limits Limits
 	// filesystem is populated transactionally by Run and remains private so
 	// callers cannot bypass preopen validation.
-	filesystem *filesystemState
+	filesystem  *filesystemState
+	httpCapture func(*httpHost)
 }
 
 // Limits bounds host resources owned by one component instance.
 type Limits struct {
-	MaxDescriptors          uint32 `json:"maxDescriptors,omitempty"`
-	MaxStreams              uint32 `json:"maxStreams,omitempty"`
-	MaxErrors               uint32 `json:"maxErrors,omitempty"`
-	MaxDirectoryStreams     uint32 `json:"maxDirectoryStreams,omitempty"`
+	MaxDescriptors      uint32 `json:"maxDescriptors,omitempty"`
+	MaxStreams          uint32 `json:"maxStreams,omitempty"`
+	MaxErrors           uint32 `json:"maxErrors,omitempty"`
+	MaxDirectoryStreams uint32 `json:"maxDirectoryStreams,omitempty"`
+	// Sockets share this budget with live resolution streams in Preview 2
+	// and in-flight DNS requests in Preview 3.
 	MaxNetworkHandles       uint32 `json:"maxNetworkHandles,omitempty"`
 	MaxPollables            uint32 `json:"maxPollables,omitempty"`
 	MaxPollInputs           uint32 `json:"maxPollInputs,omitempty"`
@@ -190,21 +203,14 @@ func Definition() wago.PluginDefinition {
 			Reason: "expose this runtime's immutable argv through wasi:cli/environment",
 		}},
 		ConfigSchema: configSchema(),
-		Provides:     []wago.ContractSpec{Contract.Spec()},
+		Provides:     []wago.ContractSpec{Contract.Spec(), command.Contract.Spec()},
 		Consumes: []wago.ContractRequirement{{
 			ID: component.Contract.ID(), Major: component.Contract.Major(), Mode: wago.ContractRequired,
 		}},
 	}
 }
 
-type pluginConfig struct {
-	Stdin  *string    `json:"stdin,omitempty"`
-	Stdout *string    `json:"stdout,omitempty"`
-	Stderr *string    `json:"stderr,omitempty"`
-	Env    *[]string  `json:"env,omitempty"`
-	Mounts *[]Preopen `json:"mounts,omitempty"`
-	Limits *Limits    `json:"limits,omitempty"`
-}
+type pluginConfig = commandconfig.Config[Preopen, Limits]
 
 func configSchema() json.RawMessage {
 	return json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"stdin":{"type":"string","enum":["inherit","eof"]},"stdout":{"type":"string","enum":["inherit","discard"]},"stderr":{"type":"string","enum":["inherit","discard"]},"env":{"type":"array","maxItems":4096,"items":{"type":"string","minLength":2,"maxLength":32768,"pattern":"^[^=\\u0000]+=[^\\u0000]*$"}},"mounts":{"type":"array","maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["guest","host"],"properties":{"guest":{"type":"string","pattern":"^/(?:[^/\\u0000]+(?:/[^/\\u0000]+)*)?$","maxLength":4096},"host":{"type":"string","minLength":1,"maxLength":4096},"read":{"type":"boolean"},"write":{"type":"boolean"},"mutateDirectory":{"type":"boolean"}}}},"limits":{"type":"object","additionalProperties":false,"properties":{"maxDescriptors":{"type":"integer","minimum":1,"maximum":65536},"maxStreams":{"type":"integer","minimum":1,"maximum":65536},"maxErrors":{"type":"integer","minimum":1,"maximum":65536},"maxDirectoryStreams":{"type":"integer","minimum":1,"maximum":65536},"maxNetworkHandles":{"type":"integer","minimum":1,"maximum":65536},"maxPollables":{"type":"integer","minimum":1,"maximum":65536},"maxPollInputs":{"type":"integer","minimum":1,"maximum":65536},"maxDirectoryEntryBytes":{"type":"integer","minimum":1,"maximum":16777216},"maxAggregateBufferBytes":{"type":"integer","minimum":1,"maximum":16777216}}}}}`)
@@ -458,16 +464,8 @@ func (p *providerPlugin) Register(reg *wago.Registrar) error {
 	if err != nil {
 		return err
 	}
-	p.cfg = Config{Stdin: newInput(os.Stdin), Stdout: newOutput(os.Stdout), Stderr: newOutput(os.Stderr)}
-	if raw.Stdin != nil && *raw.Stdin == "eof" {
-		p.cfg.Stdin = nil
-	}
-	if raw.Stdout != nil && *raw.Stdout == "discard" {
-		p.cfg.Stdout = newOutput(io.Discard)
-	}
-	if raw.Stderr != nil && *raw.Stderr == "discard" {
-		p.cfg.Stderr = newOutput(io.Discard)
-	}
+	stdin, stdout, stderr := raw.IO()
+	p.cfg = Config{Stdin: newInput(stdin), Stdout: newOutput(stdout), Stderr: newOutput(stderr)}
 	if raw.Env != nil {
 		p.cfg.Env = append([]string(nil), (*raw.Env)...)
 	}
@@ -477,7 +475,39 @@ func (p *providerPlugin) Register(reg *wago.Registrar) error {
 	if raw.Limits != nil {
 		p.cfg.Limits = *raw.Limits
 	}
-	return wagoplugin.Provide(reg, Contract, Service(p))
+	if err := wagoplugin.Provide(reg, Contract, Service(p)); err != nil {
+		return err
+	}
+	return wagoplugin.Provide(reg, command.Contract, command.Runner(p))
+}
+
+func (*providerPlugin) Matches(wasm []byte) (bool, error) {
+	name, err := runExport(wasm)
+	return name != "", err
+}
+
+func runExport(wasm []byte) (string, error) {
+	exports, err := component.InterfaceExports(wasm)
+	if err != nil {
+		return "", err
+	}
+	var selected string
+	for _, export := range exports {
+		if wasiiface.Matches(export.Interface, "wasi:cli/run@0.2") &&
+			(selected == "" || export.Name < selected) {
+			selected = export.Name
+		}
+	}
+	return selected, nil
+}
+
+func (p *providerPlugin) RunCommand(ctx context.Context, wasm []byte) (uint32, error) {
+	err := p.Run(ctx, wasm)
+	var exit *ExitError
+	if errors.As(err, &exit) {
+		return exit.Code, nil
+	}
+	return 0, err
 }
 
 func validateLimits(l Limits) error {
@@ -504,9 +534,58 @@ func (p *providerPlugin) Run(ctx context.Context, wasm []byte) error {
 	return p.components.With(func(components component.Service) error { return Run(ctx, components, wasm, cfg) })
 }
 
-// Run instantiates and executes a wasi:cli/command through an already leased
-// Component Model service.
+// Run instantiates and executes a wasi:cli/command through a Component Model
+// service. For a different world, use WithInstance.
 func Run(ctx context.Context, components component.Service, wasm []byte, cfg Config) error {
+	return RunWithOptions(ctx, components, wasm, cfg)
+}
+
+// RunWithOptions runs a Preview 2 command with additional Component Model
+// options, such as a shared compile cache or application-specific imports.
+func RunWithOptions(ctx context.Context, components component.Service, wasm []byte, cfg Config, opts ...component.Option) error {
+	command, err := runExport(wasm)
+	if err != nil {
+		return fmt.Errorf("wasi p2: read command exports: %w", err)
+	}
+	return RunExport(ctx, components, wasm, command, cfg, opts...)
+}
+
+// RunExport runs the run member of a known Preview 2 command export.
+// Use it when the exported interface name has already been inspected.
+func RunExport(ctx context.Context, components component.Service, wasm []byte, command string, cfg Config, opts ...component.Option) error {
+	if command == "" {
+		return fmt.Errorf("wasi p2: component does not export wasi:cli/run")
+	}
+	return WithInstance(ctx, components, wasm, cfg, func(in *component.Instance) error {
+		return invokeRunExport(ctx, in, command)
+	}, opts...)
+}
+
+func invokeRunExport(ctx context.Context, in *component.Instance, command string) error {
+	results, err := in.CallExport(ctx, command, "run")
+	if err != nil {
+		var exit *ExitError
+		if errors.As(err, &exit) && exit.Code == 0 {
+			return nil
+		}
+		return err
+	}
+	if len(results) != 1 {
+		return fmt.Errorf("wasi p2: run returned %d values, want 1", len(results))
+	}
+	rv, ok := results[0].(component.ResultValue)
+	if !ok {
+		return fmt.Errorf("wasi p2: run returned %T, want result", results[0])
+	}
+	if rv.IsErr {
+		return &ExitError{Code: 1}
+	}
+	return nil
+}
+
+// WithInstance instantiates any component using Preview 2 interfaces and
+// additional host imports. The instance and its preopens are closed on return.
+func WithInstance(ctx context.Context, components component.Service, wasm []byte, cfg Config, fn func(*component.Instance) error, opts ...component.Option) error {
 	if components == nil {
 		return fmt.Errorf("wasi p2: nil component service")
 	}
@@ -522,30 +601,7 @@ func Run(ctx context.Context, components component.Service, wasm []byte, cfg Con
 	}
 	defer filesystem.closeMounts()
 	cfg.filesystem = filesystem
-	return components.WithInstance(ctx, wasm, func(in *component.Instance) error {
-		exports := in.InstanceExports()
-		sort.Strings(exports)
-		for _, name := range exports {
-			if strings.HasPrefix(name, "wasi:cli/run@") {
-				results, err := in.CallExport(ctx, name, "run")
-				if err != nil {
-					return err
-				}
-				if len(results) != 1 {
-					return fmt.Errorf("wasi p2: run returned %d values, want 1", len(results))
-				}
-				rv, ok := results[0].(component.ResultValue)
-				if !ok {
-					return fmt.Errorf("wasi p2: run returned %T, want result", results[0])
-				}
-				if rv.IsErr {
-					return &ExitError{Code: 1}
-				}
-				return nil
-			}
-		}
-		return fmt.Errorf("wasi p2: component does not export wasi:cli/run")
-	}, instanceOptions(cfg)...)
+	return components.WithInstance(ctx, wasm, fn, append(instanceOptions(cfg, true), opts...)...)
 }
 
 func validateMounts(mounts []Preopen) error {
@@ -592,20 +648,21 @@ type hostState struct {
 	limits         Limits
 }
 
-// Options returns Component Model host options for the Preview 2 command
-// interfaces. The returned options can be reused across instances; each
+// Options returns Component Model host options for Preview 2 commands and
+// outbound HTTP. The returned options can be reused across instances; each
 // instantiation creates its own resource tables, quotas, and host state.
 // Configured streams and other caller-supplied capabilities retain their identity.
 // Interface patch versions are matched by the component runtime.
 func Options(cfg Config) []component.Option {
-	// Preserve the preopen snapshot formerly taken while building the options.
+	cfg.Args = append([]string(nil), cfg.Args...)
+	cfg.Env = append([]string(nil), cfg.Env...)
 	cfg.Mounts = append([]Preopen(nil), cfg.Mounts...)
 	return []component.Option{component.WithOptionsFactory(func() []component.Option {
-		return instanceOptions(cfg)
+		return instanceOptions(cfg, false)
 	})}
 }
 
-func instanceOptions(cfg Config) []component.Option {
+func instanceOptions(cfg Config, lazy bool) []component.Option {
 	limits := cfg.Limits.normalized()
 	stdin := cfg.Stdin
 	if stdin == nil {
@@ -629,7 +686,10 @@ func instanceOptions(cfg Config) []component.Option {
 	if random == nil {
 		random = crand.Reader
 	}
-	s := &hostState{stdin: stdin, stdout: stdout, stderr: stderr, base: time.Now(), wall: wall, errors: map[uint32]streamErrorValue{}, nextError: 1, pollables: map[uint32]pollableValue{}, nextPollable: 1, permits: map[uint32]uint64{}, outputs: map[uint32]OutputStream{}, outputFailed: map[uint32]bool{}, limits: limits}
+	s := &hostState{
+		stdin: stdin, stdout: stdout, stderr: stderr, base: time.Now(), wall: wall,
+		nextError: 1, nextPollable: 1, limits: limits,
+	}
 	fs := cfg.filesystem
 	if fs == nil {
 		fs = newFilesystem(cfg.Mounts, limits)
@@ -668,7 +728,10 @@ func instanceOptions(cfg Config) []component.Option {
 		return []component.Value{out}, nil
 	}
 	initialCWD := func(context.Context, []component.Value) ([]component.Value, error) {
-		return []component.Value{nil}, nil
+		if cfg.InitialCWD == "" {
+			return []component.Value{nil}, nil
+		}
+		return []component.Value{cfg.InitialCWD}, nil
 	}
 	errorDebug := func(_ context.Context, args []component.Value) ([]component.Value, error) {
 		rep, err := repArg(args)
@@ -696,6 +759,9 @@ func instanceOptions(cfg Config) []component.Option {
 		}
 		return nil, &ExitError{Code: 0}
 	}
+	exitWithCode := func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		return nil, &ExitError{Code: args[0].(uint32)}
+	}
 	writer := func(rep uint32) (OutputStream, error) {
 		switch rep {
 		case stdoutRep:
@@ -703,21 +769,7 @@ func instanceOptions(cfg Config) []component.Option {
 		case stderrRep:
 			return s.stderr, nil
 		}
-		s.mu.Lock()
-		cached := s.outputs[rep]
-		s.mu.Unlock()
-		if cached != nil {
-			return cached, nil
-		}
-		if w := fs.output(rep); w != nil {
-			out := newOutput(w)
-			s.mu.Lock()
-			if prior := s.outputs[rep]; prior != nil {
-				out = prior
-			} else {
-				s.outputs[rep] = out
-			}
-			s.mu.Unlock()
+		if out := s.fileOutput(fs, rep); out != nil {
 			return out, nil
 		}
 		return nil, fmt.Errorf("wasi:io/streams: unknown output-stream rep %d", rep)
@@ -975,6 +1027,17 @@ func instanceOptions(cfg Config) []component.Option {
 				}
 			}
 		}
+		if len(args) == 2 {
+			rep, repOK := args[0].(uint32)
+			length, lengthOK := args[1].(uint64)
+			if repOK && lengthOK && length != 0 {
+				if input := fs.networkInput(rep); input != nil {
+					if err := input.WaitReadable(ctx); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
 		return read(ctx, args)
 	}
 	skip := func(blocking bool) component.HostFunc {
@@ -1092,6 +1155,10 @@ func instanceOptions(cfg Config) []component.Option {
 						if values != nil || err != nil {
 							return values, err
 						}
+					} else if input := fs.networkInput(srcRep); input != nil && readLen > 0 {
+						if err := input.WaitReadable(ctx); err != nil {
+							return nil, err
+						}
 					}
 				}
 				got, err := read(ctx, []component.Value{args[1], readLen})
@@ -1175,64 +1242,122 @@ func instanceOptions(cfg Config) []component.Option {
 		component.WithResourceTag("wasi:io/error@0.2.0", "error", errorResource),
 		component.WithResourceTag(ifaceFilesystem, "descriptor", descriptorResource),
 		component.WithResourceTag(ifacePoll, "pollable", pollableResource),
+		component.WithHostResourceDtor(inputStreamResource, func(_ context.Context, rep uint32) error {
+			if rep == stdinRep {
+				fs.releaseStandardStream()
+				return nil
+			}
+			return fs.dropStream(rep)
+		}),
+		component.WithHostResourceDtor(outputStreamResource, func(_ context.Context, rep uint32) error {
+			if rep == stdoutRep || rep == stderrRep {
+				fs.releaseStandardStream()
+				return nil
+			}
+			return fs.dropStream(rep)
+		}),
 		component.WithHostResourceDtor(errorResource, func(_ context.Context, rep uint32) error {
 			s.mu.Lock()
 			delete(s.errors, rep)
 			s.mu.Unlock()
 			return nil
 		}),
-		custom(ifaceStdout, "get-stdout", getOutput(stdoutRep), func(t *component.TypeTable) component.FuncDesc { return t.Func(nil, t.Own(outputStreamResource)) }),
-		custom(ifaceStderr, "get-stderr", getOutput(stderrRep), func(t *component.TypeTable) component.FuncDesc { return t.Func(nil, t.Own(outputStreamResource)) }),
-		custom(ifaceStdin, "get-stdin", getStdin, func(t *component.TypeTable) component.FuncDesc { return t.Func(nil, t.Own(inputStreamResource)) }),
-		custom(ifaceEnvironment, "get-arguments", getArgs, func(t *component.TypeTable) component.FuncDesc { return t.Func(nil, t.List(component.Prim("string"))) }),
-		custom(ifaceExit, "exit", exit, func(t *component.TypeTable) component.FuncDesc {
-			return t.Func([]component.TypeRef{t.Result(component.TypeRef{}, component.TypeRef{})}, component.TypeRef{})
-		}),
-		custom(ifaceEnvironment, "get-environment", getEnv, func(t *component.TypeTable) component.FuncDesc {
-			return t.Func(nil, t.List(t.Tuple(component.Prim("string"), component.Prim("string"))))
-		}),
-		custom(ifaceEnvironment, "initial-cwd", initialCWD, func(t *component.TypeTable) component.FuncDesc {
-			return t.Func(nil, t.Option(component.Prim("string")))
-		}),
-		custom("wasi:io/error@0.2.0", "[method]error.to-debug-string", errorDebug, func(t *component.TypeTable) component.FuncDesc {
-			return t.Func([]component.TypeRef{t.Borrow(errorResource)}, component.Prim("string"))
-		}),
-		custom(ifaceStreams, "[method]output-stream.check-write", checkWrite, checkWriteDesc),
-		custom(ifaceStreams, "[method]output-stream.write", write, writeDesc),
-		custom(ifaceStreams, "[method]output-stream.blocking-write-and-flush", blockingWriteAndFlush, writeDesc),
-		custom(ifaceStreams, "[method]output-stream.blocking-flush", blockingFlush, flushDesc),
-		custom(ifaceStreams, "[method]output-stream.flush", flush, flushDesc),
-		custom(ifaceStreams, "[method]output-stream.write-zeroes", writeZeroes, writeZeroesDesc),
-		custom(ifaceStreams, "[method]output-stream.blocking-write-zeroes-and-flush", blockingWriteZeroes, writeZeroesDesc),
-		custom(ifaceStreams, "[method]output-stream.splice", splice(false), spliceDesc),
-		custom(ifaceStreams, "[method]output-stream.blocking-splice", splice(true), spliceDesc),
-		custom(ifaceStreams, "[method]input-stream.read", read, inputReadDesc),
-		custom(ifaceStreams, "[method]input-stream.blocking-read", blockingRead, inputReadDesc),
-		custom(ifaceStreams, "[method]input-stream.skip", skip(false), inputSkipDesc),
-		custom(ifaceStreams, "[method]input-stream.blocking-skip", skip(true), inputSkipDesc),
-		custom(ifaceRandom, "get-random-bytes", getRandom("get-random-bytes"), bytesRandomDesc),
-		custom(ifaceInsecure, "get-insecure-random-bytes", getRandom("get-insecure-random-bytes"), bytesRandomDesc),
-		custom(ifaceRandom, "get-random-u64", randU64("get-random-u64"), u64Result),
-		custom(ifaceInsecure, "get-insecure-random-u64", randU64("get-insecure-random-u64"), u64Result),
-		custom(ifaceSeed, "insecure-seed", seed, func(t *component.TypeTable) component.FuncDesc {
-			return t.Func(nil, t.Tuple(component.Prim("u64"), component.Prim("u64")))
-		}),
 	}
+	addOptions := func(prefix string, build func() []component.Option) {
+		if lazy {
+			opts = append(opts, component.WithInterfaceOptions(prefix, build))
+		} else {
+			opts = append(opts, build()...)
+		}
+	}
+	addOptions("wasi:cli/", func() []component.Option {
+		return []component.Option{
+			custom(ifaceStdout, "get-stdout", getOutput(stdoutRep), func(t *component.TypeTable) component.FuncDesc { return t.Func(nil, t.Own(outputStreamResource)) }),
+			custom(ifaceStderr, "get-stderr", getOutput(stderrRep), func(t *component.TypeTable) component.FuncDesc { return t.Func(nil, t.Own(outputStreamResource)) }),
+			custom(ifaceStdin, "get-stdin", getStdin, func(t *component.TypeTable) component.FuncDesc { return t.Func(nil, t.Own(inputStreamResource)) }),
+			custom(ifaceEnvironment, "get-arguments", getArgs, func(t *component.TypeTable) component.FuncDesc { return t.Func(nil, t.List(component.Prim("string"))) }),
+			custom(ifaceExit, "exit", exit, func(t *component.TypeTable) component.FuncDesc {
+				return t.Func([]component.TypeRef{t.Result(component.TypeRef{}, component.TypeRef{})}, component.TypeRef{})
+			}),
+			custom("wasi:cli/exit@0.2.12", "exit-with-code", exitWithCode, func(t *component.TypeTable) component.FuncDesc {
+				return t.Func([]component.TypeRef{component.Prim("u8")}, component.TypeRef{})
+			}),
+			custom(ifaceEnvironment, "get-environment", getEnv, func(t *component.TypeTable) component.FuncDesc {
+				return t.Func(nil, t.List(t.Tuple(component.Prim("string"), component.Prim("string"))))
+			}),
+			custom(ifaceEnvironment, "initial-cwd", initialCWD, func(t *component.TypeTable) component.FuncDesc {
+				return t.Func(nil, t.Option(component.Prim("string")))
+			}),
+		}
+	})
+	addOptions("wasi:io/", func() []component.Option {
+		return []component.Option{
+			custom("wasi:io/error@0.2.0", "[method]error.to-debug-string", errorDebug, func(t *component.TypeTable) component.FuncDesc {
+				return t.Func([]component.TypeRef{t.Borrow(errorResource)}, component.Prim("string"))
+			}),
+			custom(ifaceStreams, "[method]output-stream.check-write", checkWrite, checkWriteDesc),
+			component.WithByteListArguments(custom(ifaceStreams, "[method]output-stream.write", write, writeDesc)),
+			component.WithByteListArguments(custom(ifaceStreams, "[method]output-stream.blocking-write-and-flush", blockingWriteAndFlush, writeDesc)),
+			custom(ifaceStreams, "[method]output-stream.blocking-flush", blockingFlush, flushDesc),
+			custom(ifaceStreams, "[method]output-stream.flush", flush, flushDesc),
+			custom(ifaceStreams, "[method]output-stream.write-zeroes", writeZeroes, writeZeroesDesc),
+			custom(ifaceStreams, "[method]output-stream.blocking-write-zeroes-and-flush", blockingWriteZeroes, writeZeroesDesc),
+			custom(ifaceStreams, "[method]output-stream.splice", splice(false), spliceDesc),
+			custom(ifaceStreams, "[method]output-stream.blocking-splice", splice(true), spliceDesc),
+			custom(ifaceStreams, "[method]input-stream.read", read, inputReadDesc),
+			custom(ifaceStreams, "[method]input-stream.blocking-read", blockingRead, inputReadDesc),
+			custom(ifaceStreams, "[method]input-stream.skip", skip(false), inputSkipDesc),
+			custom(ifaceStreams, "[method]input-stream.blocking-skip", skip(true), inputSkipDesc),
+		}
+	})
+	addOptions("wasi:random/", func() []component.Option {
+		return []component.Option{
+			custom(ifaceRandom, "get-random-bytes", getRandom("get-random-bytes"), bytesRandomDesc),
+			custom(ifaceInsecure, "get-insecure-random-bytes", getRandom("get-insecure-random-bytes"), bytesRandomDesc),
+			custom(ifaceRandom, "get-random-u64", randU64("get-random-u64"), u64Result),
+			custom(ifaceInsecure, "get-insecure-random-u64", randU64("get-insecure-random-u64"), u64Result),
+			custom(ifaceSeed, "insecure-seed", seed, func(t *component.TypeTable) component.FuncDesc {
+				return t.Func(nil, t.Tuple(component.Prim("u64"), component.Prim("u64")))
+			}),
+		}
+	})
 	opts = append(opts, clockOptions(s, fs)...)
-	opts = append(opts, filesystemOptions(fs)...)
-	opts = append(opts, socketOptions(s)...)
-	// Non-TTY is a valid implementation of the terminal discovery interfaces.
-	none := func(context.Context, []component.Value) ([]component.Value, error) {
-		return []component.Value{nil}, nil
+	opts = append(opts, component.WithMatchingInterfaceOptions(func(name string) bool {
+		return wasiiface.Matches(name, "wasi:clocks/timezone@0.2")
+	}, func() []component.Option {
+		return timezoneOptions(cfg.Timezone)
+	}))
+	addOptions("wasi:filesystem/", func() []component.Option { return filesystemOptions(fs) })
+	addOptions("wasi:sockets/", func() []component.Option { return socketOptions(s, fs, cfg.LookupIP, cfg.SocketPolicy) })
+	if cfg.httpCapture != nil {
+		host, imports := httpOptions(s, fs, cfg.HTTPTransport)
+		cfg.httpCapture(host)
+		opts = append(opts, imports...)
+		opts = append(opts, host.serverOptions()...)
+	} else {
+		opts = append(opts, component.WithInterfaceOptions("wasi:http/", func() []component.Option {
+			_, imports := httpOptions(s, fs, cfg.HTTPTransport)
+			return imports
+		}))
 	}
-	opts = append(opts,
-		component.WithResourceTag(ifaceTermStdin, "terminal-input", terminalInResource),
-		component.WithResourceTag(ifaceTermStdout, "terminal-output", terminalOutResource),
-		component.WithResourceTag(ifaceTermStderr, "terminal-output", terminalOutResource),
-		terminalOption(ifaceTermStdin, "get-terminal-stdin", terminalInResource, none),
-		terminalOption(ifaceTermStdout, "get-terminal-stdout", terminalOutResource, none),
-		terminalOption(ifaceTermStderr, "get-terminal-stderr", terminalOutResource, none),
-	)
+	addOptions("wasi:cli/terminal-", func() []component.Option {
+		var stdinTTY, stdoutTTY, stderrTTY bool
+		if input, ok := cfg.Stdin.(*asyncInput); ok {
+			stdinTTY = commandconfig.Terminal(input.r)
+		}
+		if output, ok := cfg.Stdout.(*outputAdapter); ok {
+			stdoutTTY = commandconfig.Terminal(output.w)
+		}
+		if output, ok := cfg.Stderr.(*outputAdapter); ok {
+			stderrTTY = commandconfig.Terminal(output.w)
+		}
+		for _, stream := range []string{"stdin", "stdout", "stderr"} {
+			recordSurface("wasi:cli/terminal-"+stream+"@0.2.0", "get-terminal-"+stream)
+		}
+		return commandconfig.TerminalOptions("@0.2.0", terminalInResource, terminalOutResource,
+			limits.MaxStreams, stdinTTY, stdoutTTY, stderrTTY)
+	})
+
 	return opts
 }
 
@@ -1253,29 +1378,40 @@ func waitTransientStreamRetry(ctx context.Context, delay *time.Duration) error {
 	return nil
 }
 
-func terminalOption(iface, name string, resource uint32, fn component.HostFunc) component.Option {
-	return custom(iface, name, fn, func(t *component.TypeTable) component.FuncDesc {
-		return t.Func(nil, t.Option(t.Own(resource)))
-	})
+type importSignatureKey struct{ iface, name string }
+
+type importSignature struct {
+	desc    component.FuncDesc
+	resolve component.Resolver
 }
+
+// Preview 2 import types are fixed by WIT. Share their descriptors across
+// instances while binding a fresh Go callback for each instance's state.
+var importSignatures = struct {
+	sync.Mutex
+	values map[importSignatureKey]importSignature
+}{values: make(map[importSignatureKey]importSignature)}
+
 func custom(iface, name string, fn component.HostFunc, build func(*component.TypeTable) component.FuncDesc) component.Option {
 	recordSurface(iface, name)
-	t := component.NewTypeTable()
-	fd := build(t)
-	return component.WithImportCustom(iface, name, fn, fd, t.Resolver())
+	key := importSignatureKey{iface: iface, name: name}
+	importSignatures.Lock()
+	signature, ok := importSignatures.values[key]
+	if !ok {
+		t := component.NewTypeTable()
+		desc := build(t)
+		signature = importSignature{desc: desc, resolve: t.Resolver()}
+		importSignatures.values[key] = signature
+	}
+	importSignatures.Unlock()
+	return component.WithImportCustom(iface, name, fn, signature.desc, signature.resolve)
 }
 
-var surfaceRecorder struct {
-	sync.Mutex
-	fn func(string, string)
-}
+var surfaceRecorder atomic.Pointer[func(string, string)]
 
 func recordSurface(iface, name string) {
-	surfaceRecorder.Lock()
-	fn := surfaceRecorder.fn
-	surfaceRecorder.Unlock()
-	if fn != nil {
-		fn(iface, name)
+	if record := surfaceRecorder.Load(); record != nil {
+		(*record)(iface, name)
 	}
 }
 func bytesRandomDesc(t *component.TypeTable) component.FuncDesc {

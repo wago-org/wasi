@@ -9,12 +9,14 @@ import (
 	"math"
 	"os"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	component "github.com/wago-org/component-model"
+	"github.com/wago-org/wasi/internal/fileio"
+	"github.com/wago-org/wasi/internal/socketnet"
 )
 
 const (
@@ -81,11 +83,12 @@ type filesystemMount struct {
 }
 
 type descriptorNode struct {
-	file   *os.File
-	mount  int
-	flags  uint32
-	isDir  bool
-	append *appendTarget
+	file     *os.File
+	mount    int
+	flags    uint32
+	isDir    bool
+	append   *appendTarget
+	position fileio.Position
 }
 
 type appendTarget struct {
@@ -111,12 +114,17 @@ func appendTargetForNewFile(f *os.File, info fs.FileInfo, query func(*os.File, f
 }
 
 type fileStream struct {
-	mu     sync.Mutex
-	file   *os.File
-	pos    int64
-	read   bool
-	closed bool // EOF observed; guarded by mu
-	append *appendTarget
+	mu         sync.Mutex
+	file       *os.File
+	socket     *socketnet.TCPConn
+	input      *asyncInput
+	httpOutput OutputStream
+	onDrop     func()
+	pos        int64
+	position   *fileio.Position
+	read       bool
+	closed     bool // EOF observed; guarded by mu
+	append     *appendTarget
 }
 
 type directoryStream struct {
@@ -148,21 +156,21 @@ func requireDirectoryMutation(n *descriptorNode) error {
 	return nil
 }
 
-func validateChildFlags(base *descriptorNode, requested, openFlags uint32) error {
+func validateChildFlags(baseFlags, requested, openFlags uint32) error {
 	if requested&^uint32(0x3f) != 0 {
 		return hostFS.EINVAL
 	}
-	if requested&1 != 0 && base.flags&1 == 0 || requested&2 != 0 && base.flags&2 == 0 || requested&(1<<5) != 0 && base.flags&(1<<5) == 0 {
+	if requested&1 != 0 && baseFlags&1 == 0 || requested&2 != 0 && baseFlags&2 == 0 || requested&(1<<5) != 0 && baseFlags&(1<<5) == 0 {
 		return hostFS.EROFS
 	}
-	if requested&0x1c != 0 && base.flags&2 == 0 {
+	if requested&0x1c != 0 && baseFlags&2 == 0 {
 		return hostFS.EROFS
 	}
 	if openFlags&(1<<3) != 0 && requested&2 == 0 {
 		return hostFS.EINVAL
 	}
-	if openFlags&(1|1<<3) != 0 || requested&2 != 0 {
-		return requireDirectoryMutation(base)
+	if (openFlags&(1|1<<3) != 0 || requested&2 != 0) && baseFlags&(1<<5) == 0 {
+		return hostFS.EROFS
 	}
 	return nil
 }
@@ -189,8 +197,8 @@ func newFilesystem(configured []Preopen, limits Limits) *filesystemState {
 		}
 		mounts = append(mounts, filesystemMount{guest: mount.GuestPath, host: mount.HostPath, flags: flags})
 	}
-	sort.Slice(mounts, func(i, j int) bool { return mounts[i].guest < mounts[j].guest })
-	return &filesystemState{mounts: mounts, descs: map[uint32]*descriptorNode{}, streams: map[uint32]*fileStream{}, dirs: map[uint32]*directoryStream{}, nextDesc: 1, nextStream: fileStreamRepMin, nextDir: 1, limits: limits.normalized(), wall: time.Now}
+	slices.SortFunc(mounts, func(a, b filesystemMount) int { return strings.Compare(a.guest, b.guest) })
+	return &filesystemState{mounts: mounts, nextDesc: 1, nextStream: fileStreamRepMin, nextDir: 1, limits: limits.normalized(), wall: time.Now}
 }
 
 func prepareFilesystem(configured []Preopen, limits Limits) (*filesystemState, error) {
@@ -228,7 +236,7 @@ func (s *filesystemState) closeMounts() {
 func (s *filesystemState) addDesc(n *descriptorNode) (uint32, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if uint32(len(s.descs)) >= s.limits.MaxDescriptors {
+	if uint32(len(s.descs)) >= s.limits.MaxDescriptors || s.nextDesc == math.MaxUint32 {
 		return 0, hostFS.EMFILE
 	}
 	if !n.isDir && n.append == nil {
@@ -243,6 +251,9 @@ func (s *filesystemState) addDesc(n *descriptorNode) (uint32, error) {
 	}
 	rep := s.nextDesc
 	s.nextDesc++
+	if s.descs == nil {
+		s.descs = make(map[uint32]*descriptorNode)
+	}
 	s.descs[rep] = n
 	return rep, nil
 }
@@ -260,13 +271,62 @@ func (s *filesystemState) desc(rep uint32) (*descriptorNode, error) {
 func (s *filesystemState) addStream(n *fileStream) (uint32, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if uint32(len(s.streams))+s.stdStreams >= s.limits.MaxStreams {
+	if uint32(len(s.streams))+s.stdStreams >= s.limits.MaxStreams || s.nextStream == math.MaxUint32 {
 		return 0, hostFS.EMFILE
 	}
 	rep := s.nextStream
 	s.nextStream++
+	if s.streams == nil {
+		s.streams = make(map[uint32]*fileStream)
+	}
 	s.streams[rep] = n
 	return rep, nil
+}
+
+func (s *filesystemState) addOwnedStream(tag uint32, stream *fileStream) (uint32, error) {
+	rep, err := s.addStream(stream)
+	if err != nil {
+		return 0, errors.Join(err, stream.close())
+	}
+	handle, err := s.resources.TryNewOwn(tag, rep)
+	if err != nil {
+		return 0, errors.Join(hostFS.EMFILE, s.dropStream(rep))
+	}
+	return handle, nil
+}
+
+func (s *filesystemState) addSocketStreams(conn *socketnet.TCPConn) ([]component.Value, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if uint32(len(s.streams))+s.stdStreams+2 > s.limits.MaxStreams ||
+		s.nextStream > ^uint32(0)-2 {
+		return nil, false
+	}
+	in, out := s.nextStream, s.nextStream+1
+	input, output, ok := trySocketHandlePair(s.resources, inputStreamResource, outputStreamResource, in)
+	if !ok {
+		return nil, false
+	}
+	s.nextStream += 2
+	if s.streams == nil {
+		s.streams = make(map[uint32]*fileStream)
+	}
+	s.streams[in] = &fileStream{read: true, socket: conn, input: &asyncInput{r: conn}}
+	s.streams[out] = &fileStream{socket: conn}
+	return []component.Value{input, output}, true
+}
+
+func (s *filesystemState) networkInput(rep uint32) *asyncInput {
+	if rep == stdinRep {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stream := s.streams[rep]
+	if stream == nil {
+		return nil
+	}
+	return stream.input
 }
 
 func (s *filesystemState) reserveStandardStream() error {
@@ -285,14 +345,20 @@ func (s *filesystemState) releaseStandardStream() {
 	s.mu.Unlock()
 }
 
-func (s *filesystemState) output(rep uint32) io.Writer {
+func (s *filesystemState) output(rep uint32) OutputStream {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	stream := s.streams[rep]
 	if stream == nil || stream.read {
 		return nil
 	}
-	return stream
+	if stream.httpOutput != nil {
+		return stream.httpOutput
+	}
+	if stream.socket != nil {
+		return newOutput(stream.socket)
+	}
+	return newOutput(stream)
 }
 
 func (s *filesystemState) input(rep uint32) io.Reader {
@@ -315,11 +381,17 @@ func (s *fileStream) Write(p []byte) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		return s.file.WriteAt(p, info.Size())
+		return s.position.WriteAt(s.file, p, info.Size())
 	}
-	n, err := s.file.WriteAt(p, s.pos)
+	n, err := s.position.WriteAt(s.file, p, s.pos)
 	s.pos += int64(n)
 	return n, err
+}
+
+func (s *fileStream) ReadAt(p []byte, offset int64) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.position.ReadAt(s.file, p, offset)
 }
 
 func (s *filesystemState) readStream(rep uint32, length uint64) ([]component.Value, error) {
@@ -332,6 +404,14 @@ func (s *filesystemState) readStream(rep uint32, length uint64) ([]component.Val
 	if length > s.limits.ioLimit() {
 		length = s.limits.ioLimit()
 	}
+	if stream.input != nil {
+		buf := make([]byte, int(length))
+		n, err := stream.input.TryRead(buf)
+		if err != nil && n == 0 && !errors.Is(err, ErrWouldBlock) {
+			return nil, err
+		}
+		return []component.Value{component.ResultValue{Payload: buf[:n]}}, nil
+	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 	if stream.closed {
@@ -341,7 +421,7 @@ func (s *filesystemState) readStream(rep uint32, length uint64) ([]component.Val
 		return []component.Value{component.ResultValue{Payload: []byte{}}}, nil
 	}
 	buf := make([]byte, int(length))
-	n, err := stream.file.ReadAt(buf, stream.pos)
+	n, err := stream.position.ReadAt(stream.file, buf, stream.pos)
 	stream.pos += int64(n)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("input-stream.read: %w", err)
@@ -364,8 +444,8 @@ func dupFile(f *os.File) (*os.File, error) {
 }
 
 func splitRelative(name string) ([]string, error) {
-	if strings.IndexByte(name, 0) >= 0 || path.IsAbs(name) {
-		return nil, hostFS.EPERM
+	if err := validateRelativePath(name); err != nil {
+		return nil, err
 	}
 	clean := path.Clean(name)
 	if clean == "." {
@@ -426,8 +506,11 @@ func parentUnder(dir *os.File, name string) (*os.File, string, error) {
 }
 
 func parentUnderRaw(dir *os.File, name string) (*os.File, string, error) {
-	if name == "" || strings.IndexByte(name, 0) >= 0 || path.IsAbs(name) {
+	if name == "" {
 		return nil, "", hostFS.EPERM
+	}
+	if err := validateRelativePath(name); err != nil {
+		return nil, "", err
 	}
 	// Keep the original parent path until it has been resolved. Cleaning it
 	// first would turn missing/../file into file and skip the missing entry.
@@ -456,13 +539,33 @@ func statUnderPathFlags(dir *os.File, name string, pathFlags uint32) (os.FileInf
 	if pathFlags&^uint32(1) != 0 {
 		return nil, hostFS.EINVAL
 	}
-	if strings.IndexByte(name, 0) >= 0 || path.IsAbs(name) {
-		return nil, hostFS.EPERM
+	if err := validateRelativePath(name); err != nil {
+		return nil, err
 	}
 	if name == "" {
 		name = "."
 	}
 	return platformStatUnderPathFlags(dir, name, pathFlags&1 != 0)
+}
+
+func linkUnder(oldDir *os.File, oldName string, flags uint32, newDir *os.File, newName string) error {
+	if flags&^uint32(1) != 0 {
+		return hostFS.EINVAL
+	}
+	if flags&1 != 0 {
+		return linkUnderFollow(oldDir, oldName, newDir, newName)
+	}
+	oldParent, oldLeaf, err := parentUnder(oldDir, oldName)
+	if err != nil {
+		return err
+	}
+	defer oldParent.Close()
+	newParent, newLeaf, err := parentUnder(newDir, newName)
+	if err != nil {
+		return err
+	}
+	defer newParent.Close()
+	return hostFS.Linkat(int(oldParent.Fd()), oldLeaf, int(newParent.Fd()), newLeaf, 0)
 }
 
 func readlinkUnder(dir *os.File, path string) (string, error) {
@@ -507,28 +610,13 @@ func setTimesUnderPathFlags(dir *os.File, name string, pathFlags uint32, access,
 	if pathFlags&^uint32(1) != 0 {
 		return hostFS.EINVAL
 	}
-	if strings.IndexByte(name, 0) >= 0 || path.IsAbs(name) {
-		return hostFS.EPERM
+	if err := validateRelativePath(name); err != nil {
+		return err
 	}
 	if name == "" {
 		name = "."
 	}
 	return platformSetTimesUnderPathFlags(dir, name, pathFlags&1 != 0, access, modification, now)
-}
-
-func setDescriptorTimes(file *os.File, access, modification component.Value, now func() time.Time) error {
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	at, mt, changed, err := requestedTimes(access, modification, info, now)
-	if err != nil {
-		return err
-	}
-	if !changed {
-		return nil
-	}
-	return setFileTimes(file, at, mt)
 }
 
 func fsError(err error) uint32 {
@@ -551,7 +639,7 @@ func fsError(err error) uint32 {
 		return fsErrWouldBlock
 	case errors.Is(err, hostFS.EALREADY):
 		return fsErrAlready
-	case errors.Is(err, hostFS.EBADF):
+	case errors.Is(err, fs.ErrClosed), errors.Is(err, hostFS.EBADF):
 		return fsErrBadDescriptor
 	case errors.Is(err, hostFS.EBUSY):
 		return fsErrBusy
@@ -676,39 +764,41 @@ func datetime(t time.Time) component.Value {
 	return []component.Value{uint64(t.Unix()), uint32(t.Nanosecond())}
 }
 
-func requestedTimes(access, modification component.Value, info fs.FileInfo, now func() time.Time) (time.Time, time.Time, bool, error) {
-	_, currentAccess, currentModification, _, _, _ := hostStat(info)
-	parse := func(v component.Value, current time.Time) (time.Time, bool, error) {
-		x, ok := v.(component.VariantValue)
-		if !ok {
-			return time.Time{}, false, fmt.Errorf("new-timestamp is %T", v)
-		}
-		switch x.Disc {
-		case 0:
-			return current, false, nil
-		case 1:
-			return now(), true, nil
-		case 2:
-			r, ok := x.Payload.([]component.Value)
-			if !ok || len(r) != 2 {
-				return time.Time{}, false, hostFS.EINVAL
-			}
-			seconds, ok1 := r[0].(uint64)
-			nanos, ok2 := r[1].(uint32)
-			if !ok1 || !ok2 || seconds > math.MaxInt64 || nanos >= 1e9 {
-				return time.Time{}, false, hostFS.EOVERFLOW
-			}
-			return time.Unix(int64(seconds), int64(nanos)), true, nil
-		default:
+func requestedTimestamp(value component.Value, now func() time.Time) (time.Time, bool, error) {
+	x, ok := value.(component.VariantValue)
+	if !ok {
+		return time.Time{}, false, fmt.Errorf("new-timestamp is %T", value)
+	}
+	switch x.Disc {
+	case 0:
+		return time.Time{}, false, nil
+	case 1:
+		return now(), true, nil
+	case 2:
+		fields, ok := x.Payload.([]component.Value)
+		if !ok || len(fields) != 2 {
 			return time.Time{}, false, hostFS.EINVAL
 		}
+		var seconds int64
+		switch sec := fields[0].(type) {
+		case int64: // WASI 0.3 instant
+			seconds = sec
+		case uint64: // WASI 0.2 datetime
+			if sec > math.MaxInt64 {
+				return time.Time{}, false, hostFS.EOVERFLOW
+			}
+			seconds = int64(sec)
+		default:
+			return time.Time{}, false, hostFS.EOVERFLOW
+		}
+		nanos, ok := fields[1].(uint32)
+		if !ok || nanos >= 1e9 {
+			return time.Time{}, false, hostFS.EOVERFLOW
+		}
+		return time.Unix(seconds, int64(nanos)), true, nil
+	default:
+		return time.Time{}, false, hostFS.EINVAL
 	}
-	at, ac, e := parse(access, currentAccess)
-	if e != nil {
-		return time.Time{}, time.Time{}, false, e
-	}
-	mt, mc, e := parse(modification, currentModification)
-	return at, mt, ac || mc, e
 }
 
 func syncDescriptor(n *descriptorNode, dataOnly bool) error {
@@ -720,32 +810,30 @@ func syncDescriptor(n *descriptorNode, dataOnly bool) error {
 	if dataOnly {
 		return syncFileData(n.file)
 	}
-	return n.file.Sync()
+	return fileio.Sync(n.file)
 }
 
 type descriptorHandles interface {
-	NewOwn(uint32, uint32) uint32
+	TryNewOwn(uint32, uint32) (uint32, error)
 	TakeOwn(uint32, uint32) (uint32, error)
 }
 
-func (s *filesystemState) rollbackDirectories(out []component.Value, handles descriptorHandles) {
+func (s *filesystemState) rollbackDirectories(out []component.Value, handles descriptorHandles, tag uint32) {
 	for _, value := range out {
 		handle := value.([]component.Value)[0].(uint32)
-		rep, err := handles.TakeOwn(descriptorResource, handle)
+		rep, err := handles.TakeOwn(tag, handle)
 		if err != nil {
 			continue
 		}
-		s.mu.Lock()
-		node := s.descs[rep]
-		delete(s.descs, rep)
-		s.mu.Unlock()
-		if node != nil {
-			_ = node.file.Close()
-		}
+		_ = s.closeDescriptor(context.Background(), rep)
 	}
 }
 
 func (s *filesystemState) getDirectories(handles descriptorHandles) ([]component.Value, error) {
+	return s.getDirectoriesWithTag(handles, descriptorResource)
+}
+
+func (s *filesystemState) getDirectoriesWithTag(handles descriptorHandles, tag uint32) ([]component.Value, error) {
 	out := make([]component.Value, 0, len(s.mounts))
 	for i, mount := range s.mounts {
 		var f *os.File
@@ -756,52 +844,70 @@ func (s *filesystemState) getDirectories(handles descriptorHandles) ([]component
 			f, err = openPreopenDirectory(mount.host, mount.flags&(2|1<<5) != 0)
 		}
 		if err != nil {
-			s.rollbackDirectories(out, handles)
+			s.rollbackDirectories(out, handles, tag)
 			return nil, fmt.Errorf("preopen %q: %w", mount.guest, err)
 		}
 		info, err := f.Stat()
 		if err != nil || !info.IsDir() {
 			f.Close()
-			s.rollbackDirectories(out, handles)
+			s.rollbackDirectories(out, handles, tag)
 			return nil, fmt.Errorf("preopen %q is not a directory", mount.guest)
 		}
 		rep, addErr := s.addDesc(&descriptorNode{file: f, mount: i, flags: mount.flags, isDir: true})
 		if addErr != nil {
 			f.Close()
-			s.rollbackDirectories(out, handles)
+			s.rollbackDirectories(out, handles, tag)
 			return nil, addErr
 		}
-		h := handles.NewOwn(descriptorResource, rep)
+		h, err := handles.TryNewOwn(tag, rep)
+		if err != nil {
+			_ = s.closeDescriptor(context.Background(), rep)
+			s.rollbackDirectories(out, handles, tag)
+			return nil, err
+		}
 		out = append(out, []component.Value{h, mount.guest})
 	}
 	return out, nil
 }
 
-func filesystemOptions(s *filesystemState) []component.Option {
+type filesystemEncoding struct {
+	fileType func(uint32) component.Value
+	stat     func(fs.FileInfo) component.Value
+	preview3 bool
+}
+
+type filesystemBindings struct {
+	getDirectories, openAt, getType, getFlags, stat, statAt, hash, hashAt component.HostFunc
+}
+
+func (s *filesystemState) reserveOpenDescriptor(tag uint32) (uint32, uint32, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if uint32(len(s.descs)) >= s.limits.MaxDescriptors || s.nextDesc == math.MaxUint32 {
+		return 0, 0, hostFS.EMFILE
+	}
+	rep := s.nextDesc
+	handle, err := s.resources.TryNewOwn(tag, rep)
+	if err != nil {
+		return 0, 0, hostFS.EMFILE
+	}
+	s.nextDesc++
+	if s.descs == nil {
+		s.descs = make(map[uint32]*descriptorNode)
+	}
+	s.descs[rep] = nil
+	return rep, handle, nil
+}
+
+func commonFilesystemBindings(s *filesystemState, tag uint32, encoding filesystemEncoding) filesystemBindings {
 	getDirectories := func(context.Context, []component.Value) ([]component.Value, error) {
-		out, err := s.getDirectories(s.resources)
+		out, err := s.getDirectoriesWithTag(s.resources, tag)
 		if err != nil {
 			return nil, err
 		}
 		return []component.Value{out}, nil
 	}
-	filesystemErrorCode := func(_ context.Context, args []component.Value) ([]component.Value, error) {
-		if len(args) != 1 || s.ioState == nil {
-			return []component.Value{nil}, nil
-		}
-		rep, ok := args[0].(uint32)
-		if !ok {
-			return nil, fmt.Errorf("filesystem-error-code: invalid error resource")
-		}
-		s.ioState.mu.Lock()
-		value, exists := s.ioState.errors[rep]
-		s.ioState.mu.Unlock()
-		if !exists {
-			return []component.Value{nil}, nil
-		}
-		return []component.Value{fsError(value.err)}, nil
-	}
-	openAt := func(_ context.Context, args []component.Value) ([]component.Value, error) {
+	openAt := func(ctx context.Context, args []component.Value) ([]component.Value, error) {
 		n, err := s.desc(args[0].(uint32))
 		if err != nil {
 			return nil, err
@@ -810,8 +916,31 @@ func filesystemOptions(s *filesystemState) []component.Option {
 			return fsFailure(hostFS.ENOTDIR), nil
 		}
 		openFlags, descFlags := args[3].(uint32), args[4].(uint32)
-		if e := validateChildFlags(n, descFlags, openFlags); e != nil {
+		const (
+			openDirectory   = 1 << 1
+			fileOnlyOpen    = 1 | 1<<2 | 1<<3 // create, exclusive, truncate
+			mutateDirectory = 1 << 5
+		)
+		baseFlags := n.flags
+		mountFlags := s.mounts[n.mount].flags
+		if encoding.preview3 {
+			if descFlags&3 == 0 {
+				descFlags |= mountFlags & 1
+			}
+			if openFlags&(1|1<<3) != 0 {
+				descFlags |= 2
+			}
+			baseFlags = n.flags&mutateDirectory | mountFlags&3
+		} else if n.flags&mutateDirectory != 0 {
+			// A directory can authorize writable descendants through
+			// mutate-directory even when it cannot be opened for write.
+			baseFlags |= mountFlags & 2
+		}
+		if e := validateChildFlags(baseFlags, descFlags, openFlags); e != nil {
 			return fsFailure(e), nil
+		}
+		if !encoding.preview3 && openFlags&openDirectory != 0 && openFlags&fileOnlyOpen != 0 {
+			return fsFailure(hostFS.EINVAL), nil
 		}
 		readable, writable := descFlags&1 != 0, descFlags&2 != 0
 		flags := hostFS.O_RDONLY
@@ -820,7 +949,7 @@ func filesystemOptions(s *filesystemState) []component.Option {
 		} else if writable {
 			flags = hostFS.O_WRONLY
 		}
-		if openFlags&(1<<1) != 0 {
+		if openFlags&openDirectory != 0 {
 			flags = hostFS.O_RDONLY | hostFS.O_DIRECTORY
 			writable = false
 		}
@@ -836,6 +965,19 @@ func filesystemOptions(s *filesystemState) []component.Option {
 		if descFlags&(2|1<<5) != 0 {
 			flags |= hostFS.O_WRITE_ATTRIBUTES
 		}
+		// Reserve before opening so a handle limit cannot create or truncate
+		// the file for a call that will fail.
+		rep, handle, err := s.reserveOpenDescriptor(tag)
+		if err != nil {
+			return fsFailure(err), nil
+		}
+		installed := false
+		defer func() {
+			if !installed {
+				_, _ = s.resources.TakeOwn(tag, handle)
+				_ = s.closeDescriptor(ctx, rep)
+			}
+		}()
 		f, err := openUnderPathFlags(n.file, args[2].(string), flags, 0o644, args[1].(uint32))
 		if err != nil {
 			return fsFailure(err), nil
@@ -845,19 +987,28 @@ func filesystemOptions(s *filesystemState) []component.Option {
 			f.Close()
 			return fsFailure(err), nil
 		}
-		node := &descriptorNode{file: f, mount: n.mount, flags: descFlags, isDir: info.IsDir()}
+		isDir := info.IsDir()
+		if !encoding.preview3 {
+			if isDir && descFlags&2 != 0 {
+				f.Close()
+				return fsFailure(hostFS.EISDIR), nil
+			}
+			if !isDir {
+				descFlags &^= mutateDirectory
+			}
+		}
+		node := &descriptorNode{file: f, mount: n.mount, flags: descFlags, isDir: isDir}
 		if !node.isDir {
 			node.append, err = appendTargetForNewFile(f, info, appendTargetForFile)
 			if err != nil {
 				return fsFailure(err), nil
 			}
 		}
-		rep, addErr := s.addDesc(node)
-		if addErr != nil {
-			f.Close()
-			return fsFailure(addErr), nil
-		}
-		return ok(s.resources.NewOwn(descriptorResource, rep)), nil
+		s.mu.Lock()
+		s.descs[rep] = node
+		s.mu.Unlock()
+		installed = true
+		return ok(handle), nil
 	}
 	getType := func(_ context.Context, args []component.Value) ([]component.Value, error) {
 		n, e := s.desc(args[0].(uint32))
@@ -868,14 +1019,18 @@ func filesystemOptions(s *filesystemState) []component.Option {
 		if e != nil {
 			return fsFailure(e), nil
 		}
-		return ok(descriptorKind(i)), nil
+		return ok(encoding.fileType(descriptorKind(i))), nil
 	}
 	getFlags := func(_ context.Context, args []component.Value) ([]component.Value, error) {
 		n, e := s.desc(args[0].(uint32))
 		if e != nil {
 			return nil, e
 		}
-		return ok(n.flags), nil
+		flags := n.flags
+		if encoding.preview3 && n.isDir {
+			flags &^= 2
+		}
+		return ok(flags), nil
 	}
 	stat := func(_ context.Context, args []component.Value) ([]component.Value, error) {
 		n, e := s.desc(args[0].(uint32))
@@ -886,25 +1041,28 @@ func filesystemOptions(s *filesystemState) []component.Option {
 		if e != nil {
 			return fsFailure(e), nil
 		}
-		return ok(statValue(i)), nil
+		return ok(encoding.stat(i)), nil
 	}
 	statAt := func(_ context.Context, args []component.Value) ([]component.Value, error) {
 		n, e := s.desc(args[0].(uint32))
 		if e != nil {
 			return nil, e
 		}
+		if !n.isDir {
+			return fsFailure(hostFS.ENOTDIR), nil
+		}
 		i, e := statUnderPathFlags(n.file, args[2].(string), args[1].(uint32))
 		if e != nil {
 			return fsFailure(e), nil
 		}
-		return ok(statValue(i)), nil
+		return ok(encoding.stat(i)), nil
 	}
 	hash := func(_ context.Context, args []component.Value) ([]component.Value, error) {
 		n, e := s.desc(args[0].(uint32))
 		if e != nil {
 			return nil, e
 		}
-		i, e := n.file.Stat()
+		i, e := statFile(n.file)
 		if e != nil {
 			return fsFailure(e), nil
 		}
@@ -915,112 +1073,36 @@ func filesystemOptions(s *filesystemState) []component.Option {
 		if e != nil {
 			return nil, e
 		}
+		if !n.isDir {
+			return fsFailure(hostFS.ENOTDIR), nil
+		}
 		i, e := statUnderPathFlags(n.file, args[2].(string), args[1].(uint32))
 		if e != nil {
 			return fsFailure(e), nil
 		}
 		return ok(metadataHash(i)), nil
 	}
-	readViaStream := func(_ context.Context, args []component.Value) ([]component.Value, error) {
-		n, e := s.desc(args[0].(uint32))
-		if e != nil {
-			return nil, e
-		}
-		if n.flags&1 == 0 {
-			return fsFailure(hostFS.EBADF), nil
-		}
-		f, e := dupFile(n.file)
-		if e != nil {
-			return fsFailure(e), nil
-		}
-		offset, e := checkedOffset(args[1].(uint64))
-		if e != nil {
-			f.Close()
-			return fsFailure(e), nil
-		}
-		rep, addErr := s.addStream(&fileStream{file: f, pos: offset, read: true})
-		if addErr != nil {
-			f.Close()
-			return fsFailure(addErr), nil
-		}
-		return ok(s.resources.NewOwn(inputStreamResource, rep)), nil
+	return filesystemBindings{getDirectories, openAt, getType, getFlags, stat, statAt, hash, hashAt}
+}
+
+func (s *filesystemState) closeDescriptor(_ context.Context, rep uint32) error {
+	s.mu.Lock()
+	node := s.descs[rep]
+	delete(s.descs, rep)
+	s.mu.Unlock()
+	if node != nil {
+		return node.file.Close()
 	}
-	writeViaStream := func(_ context.Context, args []component.Value) ([]component.Value, error) {
-		n, e := s.desc(args[0].(uint32))
-		if e != nil {
-			return nil, e
-		}
-		if n.flags&2 == 0 {
-			return fsFailure(hostFS.EBADF), nil
-		}
-		f, e := dupFile(n.file)
-		if e != nil {
-			return fsFailure(e), nil
-		}
-		offset, e := checkedOffset(args[1].(uint64))
-		if e != nil {
-			f.Close()
-			return fsFailure(e), nil
-		}
-		rep, addErr := s.addStream(&fileStream{file: f, pos: offset})
-		if addErr != nil {
-			f.Close()
-			return fsFailure(addErr), nil
-		}
-		return ok(s.resources.NewOwn(outputStreamResource, rep)), nil
-	}
-	appendViaStream := func(_ context.Context, args []component.Value) ([]component.Value, error) {
-		n, e := s.desc(args[0].(uint32))
-		if e != nil {
-			return nil, e
-		}
-		if n.flags&2 == 0 {
-			return fsFailure(hostFS.EBADF), nil
-		}
-		f, e := dupFile(n.file)
-		if e != nil {
-			return fsFailure(e), nil
-		}
-		rep, addErr := s.addStream(&fileStream{file: f, append: n.append})
-		if addErr != nil {
-			f.Close()
-			return fsFailure(addErr), nil
-		}
-		return ok(s.resources.NewOwn(outputStreamResource, rep)), nil
-	}
-	readDirectory := func(_ context.Context, args []component.Value) ([]component.Value, error) {
-		n, e := s.desc(args[0].(uint32))
-		if e != nil {
-			return nil, e
-		}
-		if !n.isDir {
-			return fsFailure(hostFS.ENOTDIR), nil
-		}
-		f, e := newDirectoryStreamFile(n.file)
-		if e != nil {
-			return fsFailure(e), nil
-		}
-		s.mu.Lock()
-		if uint32(len(s.dirs)) >= s.limits.MaxDirectoryStreams {
-			s.mu.Unlock()
-			f.Close()
-			return fsFailure(hostFS.EMFILE), nil
-		}
-		rep := s.nextDir
-		s.nextDir++
-		s.dirs[rep] = &directoryStream{file: f}
-		s.mu.Unlock()
-		return ok(s.resources.NewOwn(directoryStreamResource, rep)), nil
-	}
-	readDirectoryEntry := func(_ context.Context, args []component.Value) ([]component.Value, error) {
-		s.mu.Lock()
-		d := s.dirs[args[0].(uint32)]
-		s.mu.Unlock()
-		if d == nil {
-			return nil, fmt.Errorf("unknown directory stream")
-		}
-		return d.readEntry(s.limits.MaxDirectoryEntryBytes), nil
-	}
+	return nil
+}
+
+type filesystemOperations struct {
+	createDirectoryAt, unlinkFileAt, removeDirectoryAt, renameAt component.HostFunc
+	syncFile, syncData, advise, setSize, setTimes, setTimesAt    component.HostFunc
+	linkAt, readlinkAt, symlinkAt, isSame                        component.HostFunc
+}
+
+func commonFilesystemOperations(s *filesystemState, preview3 bool) filesystemOperations {
 	createDirectoryAt := func(_ context.Context, args []component.Value) ([]component.Value, error) {
 		n, e := s.desc(args[0].(uint32))
 		if e != nil {
@@ -1028,6 +1110,9 @@ func filesystemOptions(s *filesystemState) []component.Option {
 		}
 		if n.flags&(1<<5) == 0 {
 			return fsFailure(hostFS.EROFS), nil
+		}
+		if preview3 && args[1].(string) == "." {
+			return fsFailure(hostFS.EEXIST), nil
 		}
 		p, name, e := parentUnder(n.file, args[1].(string))
 		if e != nil {
@@ -1049,6 +1134,9 @@ func filesystemOptions(s *filesystemState) []component.Option {
 			if n.flags&(1<<5) == 0 {
 				return fsFailure(hostFS.EROFS), nil
 			}
+			if preview3 && dir && args[1].(string) == "." {
+				return fsFailure(hostFS.EINVAL), nil
+			}
 			p, name, e := parentUnderRaw(n.file, args[1].(string))
 			if e != nil {
 				return fsFailure(e), nil
@@ -1057,6 +1145,12 @@ func filesystemOptions(s *filesystemState) []component.Option {
 			flags := 0
 			if dir {
 				flags = hostFS.AT_REMOVEDIR
+				if preview3 && strings.HasSuffix(name, "/") {
+					name = strings.TrimRight(name, "/")
+					if info, err := statUnderPathFlags(p, name, 0); err == nil && info.Mode()&os.ModeSymlink != 0 {
+						return fsFailure(hostFS.EPERM), nil
+					}
+				}
 			}
 			e = platformUnlinkAt(p, name, flags)
 			if e != nil {
@@ -1079,6 +1173,9 @@ func filesystemOptions(s *filesystemState) []component.Option {
 		}
 		if a.mount != b.mount {
 			return fsFailure(hostFS.EXDEV), nil
+		}
+		if preview3 && (args[1].(string) == "." || args[3].(string) == ".") {
+			return fsFailure(hostFS.EINVAL), nil
 		}
 		ap, an, e := parentUnderRaw(a.file, args[1].(string))
 		if e != nil {
@@ -1116,8 +1213,22 @@ func filesystemOptions(s *filesystemState) []component.Option {
 		}
 		return ok(nil), nil
 	}
-	advise := func(context.Context, []component.Value) ([]component.Value, error) {
-		return fsFailure(hostFS.ENOTSUP), nil
+	advise := func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		n, err := s.desc(args[0].(uint32))
+		if err != nil {
+			return nil, err
+		}
+		if n.isDir {
+			return fsFailure(hostFS.EBADF), nil
+		}
+		offset, length := args[1].(uint64), args[2].(uint64)
+		if offset > math.MaxInt64 || length > math.MaxInt64-offset {
+			return fsFailure(hostFS.EFBIG), nil
+		}
+		if err := adviseFile(n.file, int64(offset), int64(length), args[3].(uint32)); err != nil {
+			return fsFailure(err), nil
+		}
+		return ok(nil), nil
 	}
 	setSize := func(_ context.Context, args []component.Value) ([]component.Value, error) {
 		n, e := s.desc(args[0].(uint32))
@@ -1125,65 +1236,22 @@ func filesystemOptions(s *filesystemState) []component.Option {
 			return nil, e
 		}
 		if n.flags&2 == 0 {
+			if preview3 {
+				return fsFailure(hostFS.EBADF), nil
+			}
 			return fsFailure(hostFS.EROFS), nil
 		}
 		size, e := checkedOffset(args[1].(uint64))
+		if preview3 && e != nil {
+			return fsFailure(hostFS.EFBIG), nil
+		}
 		if e == nil {
-			e = n.file.Truncate(size)
+			e = fileio.Truncate(n.file, size)
 		}
 		if e != nil {
 			return fsFailure(e), nil
 		}
 		return ok(nil), nil
-	}
-	directRead := func(_ context.Context, args []component.Value) ([]component.Value, error) {
-		n, e := s.desc(args[0].(uint32))
-		if e != nil {
-			return nil, e
-		}
-		if n.flags&1 == 0 {
-			return fsFailure(hostFS.EBADF), nil
-		}
-		length := args[1].(uint64)
-		if length > s.limits.ioLimit() {
-			length = s.limits.ioLimit()
-		}
-		offset, e := checkedOffset(args[2].(uint64))
-		if e != nil {
-			return fsFailure(e), nil
-		}
-		buf := make([]byte, int(length))
-		got, readErr := n.file.ReadAt(buf, offset)
-		eof := errors.Is(readErr, io.EOF)
-		if readErr != nil && !eof {
-			return fsFailure(readErr), nil
-		}
-		return ok([]component.Value{buf[:got], eof}), nil
-	}
-	directWrite := func(_ context.Context, args []component.Value) ([]component.Value, error) {
-		n, e := s.desc(args[0].(uint32))
-		if e != nil {
-			return nil, e
-		}
-		if n.flags&2 == 0 {
-			return fsFailure(hostFS.EROFS), nil
-		}
-		buf, e := bytesValue(args[1])
-		if e != nil {
-			return nil, e
-		}
-		offset, e := checkedOffset(args[2].(uint64))
-		if e != nil {
-			return fsFailure(e), nil
-		}
-		got, e := n.file.WriteAt(buf, offset)
-		if e == nil && got != len(buf) {
-			e = io.ErrShortWrite
-		}
-		if e != nil {
-			return fsFailure(e), nil
-		}
-		return ok(uint64(got)), nil
 	}
 	setTimes := func(_ context.Context, args []component.Value) ([]component.Value, error) {
 		n, e := s.desc(args[0].(uint32))
@@ -1191,6 +1259,9 @@ func filesystemOptions(s *filesystemState) []component.Option {
 			return nil, e
 		}
 		if n.flags&2 == 0 {
+			if preview3 {
+				return fsFailure(hostFS.EACCES), nil
+			}
 			return fsFailure(hostFS.EROFS), nil
 		}
 		e = setDescriptorTimes(n.file, args[1], args[2], s.wall)
@@ -1228,20 +1299,7 @@ func filesystemOptions(s *filesystemState) []component.Option {
 		if a.mount != b.mount {
 			return fsFailure(hostFS.EXDEV), nil
 		}
-		if args[1].(uint32)&1 != 0 {
-			return fsFailure(hostFS.ENOTSUP), nil
-		}
-		ap, an, e := parentUnder(a.file, args[2].(string))
-		if e != nil {
-			return fsFailure(e), nil
-		}
-		defer ap.Close()
-		bp, bn, e := parentUnder(b.file, args[4].(string))
-		if e != nil {
-			return fsFailure(e), nil
-		}
-		defer bp.Close()
-		e = hostFS.Linkat(int(ap.Fd()), an, int(bp.Fd()), bn, 0)
+		e = linkUnder(a.file, args[2].(string), args[1].(uint32), b.file, args[4].(string))
 		if e != nil {
 			return fsFailure(e), nil
 		}
@@ -1292,76 +1350,249 @@ func filesystemOptions(s *filesystemState) []component.Option {
 		return []component.Value{os.SameFile(ai, bi)}, nil
 	}
 
+	return filesystemOperations{
+		createDirectoryAt: createDirectoryAt, unlinkFileAt: removeAt(false), removeDirectoryAt: removeAt(true), renameAt: renameAt,
+		syncFile: syncFile, syncData: syncData, advise: advise, setSize: setSize, setTimes: setTimes, setTimesAt: setTimesAt,
+		linkAt: linkAt, readlinkAt: readlinkAt, symlinkAt: symlinkAt, isSame: isSame,
+	}
+}
+
+func filesystemOptions(s *filesystemState) []component.Option {
+	common := commonFilesystemBindings(s, descriptorResource, filesystemEncoding{
+		fileType: func(kind uint32) component.Value { return kind },
+		stat:     statValue,
+	})
+	ops := commonFilesystemOperations(s, false)
+	filesystemErrorCode := func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		if len(args) != 1 || s.ioState == nil {
+			return []component.Value{nil}, nil
+		}
+		rep, ok := args[0].(uint32)
+		if !ok {
+			return nil, fmt.Errorf("filesystem-error-code: invalid error resource")
+		}
+		s.ioState.mu.Lock()
+		value, exists := s.ioState.errors[rep]
+		s.ioState.mu.Unlock()
+		if !exists {
+			return []component.Value{nil}, nil
+		}
+		return []component.Value{fsError(value.err)}, nil
+	}
+	readViaStream := func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		n, e := s.desc(args[0].(uint32))
+		if e != nil {
+			return nil, e
+		}
+		if n.flags&1 == 0 {
+			return fsFailure(hostFS.EBADF), nil
+		}
+		f, e := dupFile(n.file)
+		if e != nil {
+			return fsFailure(e), nil
+		}
+		offset, e := checkedOffset(args[1].(uint64))
+		if e != nil {
+			f.Close()
+			return fsFailure(e), nil
+		}
+		handle, addErr := s.addOwnedStream(inputStreamResource, &fileStream{file: f, pos: offset, position: &n.position, read: true})
+		if addErr != nil {
+			return fsFailure(addErr), nil
+		}
+		return ok(handle), nil
+	}
+	writeViaStream := func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		n, e := s.desc(args[0].(uint32))
+		if e != nil {
+			return nil, e
+		}
+		if n.flags&2 == 0 {
+			return fsFailure(hostFS.EBADF), nil
+		}
+		f, e := dupFile(n.file)
+		if e != nil {
+			return fsFailure(e), nil
+		}
+		offset, e := checkedOffset(args[1].(uint64))
+		if e != nil {
+			f.Close()
+			return fsFailure(e), nil
+		}
+		handle, addErr := s.addOwnedStream(outputStreamResource, &fileStream{file: f, pos: offset, position: &n.position})
+		if addErr != nil {
+			return fsFailure(addErr), nil
+		}
+		return ok(handle), nil
+	}
+	appendViaStream := func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		n, e := s.desc(args[0].(uint32))
+		if e != nil {
+			return nil, e
+		}
+		if n.flags&2 == 0 {
+			return fsFailure(hostFS.EBADF), nil
+		}
+		f, e := dupFile(n.file)
+		if e != nil {
+			return fsFailure(e), nil
+		}
+		handle, addErr := s.addOwnedStream(outputStreamResource, &fileStream{file: f, position: &n.position, append: n.append})
+		if addErr != nil {
+			return fsFailure(addErr), nil
+		}
+		return ok(handle), nil
+	}
+	readDirectory := func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		n, e := s.desc(args[0].(uint32))
+		if e != nil {
+			return nil, e
+		}
+		rep, _, err := s.openDirectoryStream(n)
+		if err != nil {
+			return fsFailure(err), nil
+		}
+		handle, err := s.resources.TryNewOwn(directoryStreamResource, rep)
+		if err != nil {
+			_ = s.dropDirectoryStream(rep)
+			return fsFailure(hostFS.EMFILE), nil
+		}
+		return ok(handle), nil
+	}
+	readDirectoryEntry := func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		s.mu.Lock()
+		d := s.dirs[args[0].(uint32)]
+		s.mu.Unlock()
+		if d == nil {
+			return nil, fmt.Errorf("unknown directory stream")
+		}
+		return d.readEntry(s.limits.MaxDirectoryEntryBytes), nil
+	}
+	directRead := func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		n, e := s.desc(args[0].(uint32))
+		if e != nil {
+			return nil, e
+		}
+		if n.flags&1 == 0 {
+			return fsFailure(hostFS.EBADF), nil
+		}
+		length := args[1].(uint64)
+		if length > s.limits.ioLimit() {
+			length = s.limits.ioLimit()
+		}
+		offset, e := checkedOffset(args[2].(uint64))
+		if e != nil {
+			return fsFailure(e), nil
+		}
+		buf := make([]byte, int(length))
+		got, readErr := n.position.ReadAt(n.file, buf, offset)
+		eof := errors.Is(readErr, io.EOF)
+		if readErr != nil && !eof {
+			return fsFailure(readErr), nil
+		}
+		return ok([]component.Value{buf[:got], eof}), nil
+	}
+	directWrite := func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		n, e := s.desc(args[0].(uint32))
+		if e != nil {
+			return nil, e
+		}
+		if n.flags&2 == 0 {
+			return fsFailure(hostFS.EROFS), nil
+		}
+		buf, e := bytesValue(args[1])
+		if e != nil {
+			return nil, e
+		}
+		offset, e := checkedOffset(args[2].(uint64))
+		if e != nil {
+			return fsFailure(e), nil
+		}
+		got, e := n.position.WriteAt(n.file, buf, offset)
+		if e == nil && got != len(buf) {
+			e = io.ErrShortWrite
+		}
+		if e != nil {
+			return fsFailure(e), nil
+		}
+		return ok(uint64(got)), nil
+	}
+
 	return []component.Option{
 		component.WithResourceTag(ifaceFilesystem, "descriptor", descriptorResource),
 		component.WithResourceTag(ifaceFilesystem, "directory-entry-stream", directoryStreamResource),
-		component.WithHostResourceDtor(descriptorResource, func(_ context.Context, rep uint32) error {
-			s.mu.Lock()
-			n := s.descs[rep]
-			delete(s.descs, rep)
-			s.mu.Unlock()
-			if n != nil {
-				return n.file.Close()
-			}
-			return nil
-		}),
-		component.WithHostResourceDtor(inputStreamResource, func(_ context.Context, rep uint32) error {
-			if rep == stdinRep {
-				s.releaseStandardStream()
-				return nil
-			}
-			return s.dropStream(rep)
-		}),
-		component.WithHostResourceDtor(outputStreamResource, func(_ context.Context, rep uint32) error {
-			if rep == stdoutRep || rep == stderrRep {
-				s.releaseStandardStream()
-				return nil
-			}
-			return s.dropStream(rep)
-		}),
+		component.WithHostResourceDtor(descriptorResource, s.closeDescriptor),
 		component.WithHostResourceDtor(directoryStreamResource, func(_ context.Context, rep uint32) error {
-			s.mu.Lock()
-			d := s.dirs[rep]
-			delete(s.dirs, rep)
-			s.mu.Unlock()
-			if d != nil {
-				return closeDirectoryStream(d)
-			}
-			return nil
+			return s.dropDirectoryStream(rep)
 		}),
-		custom(ifacePreopens, "get-directories", getDirectories, func(t *component.TypeTable) component.FuncDesc {
+		custom(ifacePreopens, "get-directories", common.getDirectories, func(t *component.TypeTable) component.FuncDesc {
 			return t.Func(nil, t.List(t.Tuple(t.Own(descriptorResource), component.Prim("string"))))
 		}),
 		custom(ifaceFilesystem, "filesystem-error-code", filesystemErrorCode, filesystemErrorCodeDesc),
-		custom(ifaceFilesystem, "[method]descriptor.open-at", openAt, openAtDesc),
-		custom(ifaceFilesystem, "[method]descriptor.get-type", getType, getTypeDesc),
-		custom(ifaceFilesystem, "[method]descriptor.get-flags", getFlags, getFlagsDesc),
-		custom(ifaceFilesystem, "[method]descriptor.stat", stat, statDesc),
-		custom(ifaceFilesystem, "[method]descriptor.stat-at", statAt, statAtDesc),
-		custom(ifaceFilesystem, "[method]descriptor.metadata-hash", hash, metadataHashDesc),
-		custom(ifaceFilesystem, "[method]descriptor.metadata-hash-at", hashAt, metadataHashAtDesc),
+		custom(ifaceFilesystem, "[method]descriptor.open-at", common.openAt, openAtDesc),
+		custom(ifaceFilesystem, "[method]descriptor.get-type", common.getType, getTypeDesc),
+		custom(ifaceFilesystem, "[method]descriptor.get-flags", common.getFlags, getFlagsDesc),
+		custom(ifaceFilesystem, "[method]descriptor.stat", common.stat, statDesc),
+		custom(ifaceFilesystem, "[method]descriptor.stat-at", common.statAt, statAtDesc),
+		custom(ifaceFilesystem, "[method]descriptor.metadata-hash", common.hash, metadataHashDesc),
+		custom(ifaceFilesystem, "[method]descriptor.metadata-hash-at", common.hashAt, metadataHashAtDesc),
 		custom(ifaceFilesystem, "[method]descriptor.read-via-stream", readViaStream, readViaStreamDesc),
 		custom(ifaceFilesystem, "[method]descriptor.write-via-stream", writeViaStream, writeViaStreamDesc),
 		custom(ifaceFilesystem, "[method]descriptor.append-via-stream", appendViaStream, appendViaStreamDesc),
 		custom(ifaceFilesystem, "[method]descriptor.read-directory", readDirectory, readDirectoryDesc),
 		custom(ifaceFilesystem, "[method]directory-entry-stream.read-directory-entry", readDirectoryEntry, readDirectoryEntryDesc),
-		custom(ifaceFilesystem, "[method]descriptor.create-directory-at", createDirectoryAt, pathMutationDesc),
-		custom(ifaceFilesystem, "[method]descriptor.unlink-file-at", removeAt(false), pathMutationDesc),
-		custom(ifaceFilesystem, "[method]descriptor.remove-directory-at", removeAt(true), pathMutationDesc),
-		custom(ifaceFilesystem, "[method]descriptor.rename-at", renameAt, renameAtDesc),
-		custom(ifaceFilesystem, "[method]descriptor.sync", syncFile, syncDesc),
-		custom(ifaceFilesystem, "[method]descriptor.sync-data", syncData, syncDesc),
-		custom(ifaceFilesystem, "[method]descriptor.advise", advise, adviseDesc),
-		custom(ifaceFilesystem, "[method]descriptor.set-size", setSize, setSizeDesc),
-		custom(ifaceFilesystem, "[method]descriptor.set-times", setTimes, setTimesDesc),
+		custom(ifaceFilesystem, "[method]descriptor.create-directory-at", ops.createDirectoryAt, pathMutationDesc),
+		custom(ifaceFilesystem, "[method]descriptor.unlink-file-at", ops.unlinkFileAt, pathMutationDesc),
+		custom(ifaceFilesystem, "[method]descriptor.remove-directory-at", ops.removeDirectoryAt, pathMutationDesc),
+		custom(ifaceFilesystem, "[method]descriptor.rename-at", ops.renameAt, renameAtDesc),
+		custom(ifaceFilesystem, "[method]descriptor.sync", ops.syncFile, syncDesc),
+		custom(ifaceFilesystem, "[method]descriptor.sync-data", ops.syncData, syncDesc),
+		custom(ifaceFilesystem, "[method]descriptor.advise", ops.advise, adviseDesc),
+		custom(ifaceFilesystem, "[method]descriptor.set-size", ops.setSize, setSizeDesc),
+		custom(ifaceFilesystem, "[method]descriptor.set-times", ops.setTimes, setTimesDesc),
 		custom(ifaceFilesystem, "[method]descriptor.read", directRead, directReadDesc),
-		custom(ifaceFilesystem, "[method]descriptor.write", directWrite, directWriteDesc),
-		custom(ifaceFilesystem, "[method]descriptor.set-times-at", setTimesAt, setTimesAtDesc),
-		custom(ifaceFilesystem, "[method]descriptor.link-at", linkAt, linkAtDesc),
-		custom(ifaceFilesystem, "[method]descriptor.readlink-at", readlinkAt, readlinkAtDesc),
-		custom(ifaceFilesystem, "[method]descriptor.symlink-at", symlinkAt, symlinkAtDesc),
-		custom(ifaceFilesystem, "[method]descriptor.is-same-object", isSame, isSameDesc),
+		component.WithByteListArguments(custom(ifaceFilesystem, "[method]descriptor.write", directWrite, directWriteDesc)),
+		custom(ifaceFilesystem, "[method]descriptor.set-times-at", ops.setTimesAt, setTimesAtDesc),
+		custom(ifaceFilesystem, "[method]descriptor.link-at", ops.linkAt, linkAtDesc),
+		custom(ifaceFilesystem, "[method]descriptor.readlink-at", ops.readlinkAt, readlinkAtDesc),
+		custom(ifaceFilesystem, "[method]descriptor.symlink-at", ops.symlinkAt, symlinkAtDesc),
+		custom(ifaceFilesystem, "[method]descriptor.is-same-object", ops.isSame, isSameDesc),
 	}
+}
+
+func (s *filesystemState) openDirectoryStream(node *descriptorNode) (uint32, *directoryStream, error) {
+	if !node.isDir {
+		return 0, nil, hostFS.ENOTDIR
+	}
+	file, err := newDirectoryStreamFile(node.file)
+	if err != nil {
+		return 0, nil, err
+	}
+	directory := &directoryStream{file: file}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if uint32(len(s.dirs)) >= s.limits.MaxDirectoryStreams || s.nextDir == math.MaxUint32 {
+		_ = file.Close()
+		return 0, nil, hostFS.EMFILE
+	}
+	rep := s.nextDir
+	s.nextDir++
+	if s.dirs == nil {
+		s.dirs = make(map[uint32]*directoryStream)
+	}
+	s.dirs[rep] = directory
+	return rep, directory, nil
+}
+
+func (s *filesystemState) dropDirectoryStream(rep uint32) error {
+	s.mu.Lock()
+	directory := s.dirs[rep]
+	delete(s.dirs, rep)
+	s.mu.Unlock()
+	if directory == nil {
+		return nil
+	}
+	return closeDirectoryStream(directory)
 }
 
 func (s *filesystemState) dropStream(rep uint32) error {
@@ -1376,10 +1607,30 @@ func (s *filesystemState) dropStream(rep uint32) error {
 		delete(s.ioState.outputFailed, rep)
 		s.ioState.mu.Unlock()
 	}
-	if n != nil {
-		return n.file.Close()
+	return n.close()
+}
+
+func (n *fileStream) close() error {
+	if n == nil {
+		return nil
 	}
-	return nil
+	if n.socket != nil {
+		// The parent resource owns the connection. The stream owns one
+		// direction, and may be dropped after that connection closes.
+		if n.read {
+			_ = n.socket.CloseRead()
+		} else {
+			_ = n.socket.CloseWrite()
+		}
+		return nil
+	}
+	if n.onDrop != nil {
+		n.onDrop()
+		return nil
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.file.Close()
 }
 
 func errorCode(t *component.TypeTable) component.TypeRef {

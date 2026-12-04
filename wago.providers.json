@@ -7,7 +7,7 @@
         "id": "github.com/wago-org/wasi",
         "name": "WASI",
         "version": "0.3.1",
-        "description": "Experimental bundle of Preview 1 and WASI 0.2 command imports.",
+        "description": "Experimental bundle of WASI Preview 1, Preview 2 and Preview 3 command hosts.",
         "stability": "experimental",
         "compatibility": {
           "engines": {
@@ -38,10 +38,14 @@
           {
             "id": "github.com/wago-org/wasi/p2",
             "version": "^0.3.0"
+          },
+          {
+            "id": "github.com/wago-org/wasi/p3",
+            "version": "^0.3.0"
           }
         ]
       },
-      "definitionDigest": "sha256:02b0d1f69348f368cf17bb51dd7206b879c67fbb07553250d393dc932df70729"
+      "definitionDigest": "sha256:c20c53c4d6b06fe79965d980f021a1a25ad26714abd63b3d6a927a7ea1401358"
     },
     {
       "importPath": "github.com/wago-org/wasi/register",
@@ -357,6 +361,10 @@
         },
         "provides": [
           {
+            "id": "github.com/wago-org/wago/component-command",
+            "major": 1
+          },
+          {
             "id": "github.com/wago-org/wasi/p2/command",
             "major": 1
           }
@@ -369,7 +377,191 @@
           }
         ]
       },
-      "definitionDigest": "sha256:84aef065c6a19121c43e4bf39b73e94f5817026ee255469cf9af9c0bf3428318"
+      "definitionDigest": "sha256:da5f10e1c303cb3a4693df37db0ab13842e003d49eb3d8db595936262aea97db"
+    },
+    {
+      "importPath": "github.com/wago-org/wasi/register",
+      "definition": {
+        "id": "github.com/wago-org/wasi/p3",
+        "name": "WASI Preview 3",
+        "version": "0.3.1",
+        "description": "Experimental WASI 0.3 commands with native async streams and clocks.",
+        "stability": "experimental",
+        "compatibility": {
+          "engines": {
+            "go": "\u003e=1.22",
+            "wago": "\u003e=0.1.0"
+          },
+          "platforms": [
+            "darwin/arm64",
+            "linux/amd64",
+            "linux/arm64",
+            "windows/amd64",
+            "windows/arm64"
+          ]
+        },
+        "provenance": {
+          "homepage": "https://github.com/wago-org/wasi",
+          "repository": "https://github.com/wago-org/wasi",
+          "license": "Apache-2.0",
+          "authors": [
+            "The Wago authors"
+          ]
+        },
+        "requires": [
+          {
+            "id": "github.com/wago-org/component-model",
+            "version": "^0.1.0"
+          }
+        ],
+        "authorities": [
+          {
+            "name": "host.arguments.read",
+            "mode": "required",
+            "reason": "expose this runtime's immutable argv through WASI 0.3",
+            "scope": {}
+          }
+        ],
+        "configSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "env": {
+              "items": {
+                "maxLength": 32768,
+                "minLength": 2,
+                "pattern": "^[^=\\u0000]+=[^\\u0000]*$",
+                "type": "string"
+              },
+              "maxItems": 4096,
+              "type": "array"
+            },
+            "limits": {
+              "additionalProperties": false,
+              "properties": {
+                "maxAggregateBufferBytes": {
+                  "maximum": 16777216,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "maxDescriptors": {
+                  "maximum": 65536,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "maxDirectoryEntryBytes": {
+                  "maximum": 16777216,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "maxDirectoryStreams": {
+                  "maximum": 65536,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "maxErrors": {
+                  "maximum": 65536,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "maxNetworkHandles": {
+                  "maximum": 65536,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "maxPollInputs": {
+                  "maximum": 65536,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "maxPollables": {
+                  "maximum": 65536,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "maxStreams": {
+                  "maximum": 65536,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "mounts": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "guest": {
+                    "maxLength": 4096,
+                    "pattern": "^/(?:[^/\\u0000]+(?:/[^/\\u0000]+)*)?$",
+                    "type": "string"
+                  },
+                  "host": {
+                    "maxLength": 4096,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "mutateDirectory": {
+                    "type": "boolean"
+                  },
+                  "read": {
+                    "type": "boolean"
+                  },
+                  "write": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "guest",
+                  "host"
+                ],
+                "type": "object"
+              },
+              "maxItems": 64,
+              "type": "array"
+            },
+            "stderr": {
+              "enum": [
+                "inherit",
+                "discard"
+              ],
+              "type": "string"
+            },
+            "stdin": {
+              "enum": [
+                "inherit",
+                "eof"
+              ],
+              "type": "string"
+            },
+            "stdout": {
+              "enum": [
+                "inherit",
+                "discard"
+              ],
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "provides": [
+          {
+            "id": "github.com/wago-org/wago/component-command",
+            "major": 1
+          },
+          {
+            "id": "github.com/wago-org/wasi/p3/command",
+            "major": 1
+          }
+        ],
+        "consumes": [
+          {
+            "id": "github.com/wago-org/component-model/runtime",
+            "major": 1,
+            "mode": "required"
+          }
+        ]
+      },
+      "definitionDigest": "sha256:4701a69690c34c1a4da470a8ad7dc88d2ca47eca4e0c47ffd826bc44989912fa"
     }
   ]
 }

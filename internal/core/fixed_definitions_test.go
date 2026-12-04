@@ -66,10 +66,10 @@ var referenceBindings = func() []referenceBinding {
 		{"path_unlink_file", dispatchpathUnlinkFile, i32x3, i32, CapPathWrite, "unlink a file"},
 		{"poll_oneoff", dispatchpollOneoff, i32x4, i32, CapPoll, "wait for events"},
 		{"proc_raise", dispatchprocRaise, i32, i32, CapUnsupported, "raise a signal (unsupported)"},
-		{"sock_accept", dispatchsockAccept, i32x3, i32, CapUnsupported, "accept a socket (unsupported)"},
-		{"sock_recv", dispatchsockRecv, []wago.ValType{i32v, i32v, i32v, i32v, i32v, i32v}, i32, CapUnsupported, "receive from a socket (unsupported)"},
-		{"sock_send", dispatchsockSend, []wago.ValType{i32v, i32v, i32v, i32v, i32v}, i32, CapUnsupported, "send to a socket (unsupported)"},
-		{"sock_shutdown", dispatchsockShutdown, i32x2, i32, CapUnsupported, "shut down a socket (unsupported)"},
+		{"sock_accept", dispatchsockAccept, i32x3, i32, CapSocket, "accept a socket"},
+		{"sock_recv", dispatchsockRecv, []wago.ValType{i32v, i32v, i32v, i32v, i32v, i32v}, i32, CapSocket, "receive from a socket"},
+		{"sock_send", dispatchsockSend, []wago.ValType{i32v, i32v, i32v, i32v, i32v}, i32, CapSocket, "send to a socket"},
+		{"sock_shutdown", dispatchsockShutdown, i32x2, i32, CapSocket, "shut down a socket"},
 	}
 }()
 

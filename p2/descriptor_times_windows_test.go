@@ -21,7 +21,9 @@ func TestDescriptorTimesRejectsUnrepresentableWindowsTime(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			file := timestampDescriptorForTest(t, false)
 			initial := time.Date(2000, 1, 2, 3, 4, 5, 123456700, time.UTC)
-			requireNativeTimestampControl(t, file, initial, initial)
+			if !supportsNativeTimestamp(t, file, initial, initial) {
+				return
+			}
 			at, mt := time.Unix(1700000000, 123456700), time.Unix(math.MaxInt64, 0)
 			if accessInvalid {
 				at, mt = mt, at

@@ -48,7 +48,7 @@ func errno(err error) error {
 		case windows.STATUS_REPARSE_POINT_ENCOUNTERED:
 			return syscall.ELOOP
 		case windows.STATUS_NOT_A_DIRECTORY:
-			return syscall.ENOTDIR
+			return windows.ERROR_DIRECTORY
 		case windows.STATUS_FILE_IS_A_DIRECTORY:
 			return syscall.EISDIR
 		case windows.STATUS_OBJECT_NAME_COLLISION:
@@ -129,6 +129,10 @@ func openAt(root windows.Handle, name string, flags int, mode uint32, directory,
 			// with the requested access without resolving its pathname again.
 			return reopenDirectoryAccess(root, windows.FILE_GENERIC_READ|additionalAccess)
 		}
+		if directory {
+			// A directory opened as "." needs its own enumeration cursor.
+			return ReopenDirectory(root)
+		}
 		process := windows.CurrentProcess()
 		var duplicate windows.Handle
 		if err := windows.DuplicateHandle(process, root, process, &duplicate, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
@@ -196,20 +200,11 @@ func MkdirAt(root windows.Handle, name string) error {
 }
 
 func openForMutation(root windows.Handle, name string, directory int, access uint32) (windows.Handle, error) {
-	return openForMutationChecked(root, name, directory, access, false)
-}
-
-func openForMutationChecked(root windows.Handle, name string, directory int, access uint32, noReparse bool) (windows.Handle, error) {
-	oa, err := objectAttributes(root, name, noReparse)
+	oa, err := objectAttributes(root, name, false)
 	if err != nil {
 		return windows.InvalidHandle, err
 	}
 	options := uint32(windows.FILE_OPEN_REPARSE_POINT | windows.FILE_OPEN_FOR_BACKUP_INTENT | windows.FILE_SYNCHRONOUS_IO_NONALERT)
-	if noReparse {
-		// Let OBJ_DONT_REPARSE reject a link before reparse processing. Opening
-		// the reparse point itself could accept a directory link as a directory.
-		options &^= windows.FILE_OPEN_REPARSE_POINT
-	}
 	if directory > 0 {
 		options |= windows.FILE_DIRECTORY_FILE
 	} else if directory == 0 {
@@ -220,13 +215,21 @@ func openForMutationChecked(root windows.Handle, name string, directory int, acc
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		windows.FILE_OPEN, options, 0, 0)
 	if err != nil {
-		if noReparse && directory > 0 && err == windows.STATUS_NOT_A_DIRECTORY {
-			// syscall.ENOTDIR aliases ERROR_PATH_NOT_FOUND on Windows.
-			return windows.InvalidHandle, windows.ERROR_DIRECTORY
-		}
 		return windows.InvalidHandle, errno(err)
 	}
 	return handle, nil
+}
+
+func requireOrdinaryDirectory(handle windows.Handle) error {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return windows.ERROR_DIRECTORY
+	}
+	return nil
 }
 
 // OpenMetadataAt opens a single component without following its reparse point
@@ -276,23 +279,24 @@ func deleteAt(root windows.Handle, name string, directory, requireDirectory bool
 	if name == "." {
 		return syscall.EINVAL
 	}
-	directoryMode := -1
-	if requireDirectory {
-		directoryMode = 1
-	}
-	h, err := openForMutationChecked(root, name, directoryMode, windows.DELETE|windows.FILE_READ_ATTRIBUTES, requireDirectory)
+	h, err := openForMutation(root, name, -1, windows.DELETE|windows.FILE_READ_ATTRIBUTES)
 	if err != nil {
 		return err
 	}
 	f := os.NewFile(uintptr(h), name)
 	defer f.Close()
+	if requireDirectory {
+		if err := requireOrdinaryDirectory(h); err != nil {
+			return err
+		}
+	}
 	info, err := f.Stat()
 	if err != nil {
 		return err
 	}
 	isSymlink := info.Mode()&os.ModeSymlink != 0
 	if directory && (!info.IsDir() || isSymlink) {
-		return syscall.ENOTDIR
+		return windows.ERROR_DIRECTORY
 	}
 	if !directory && info.IsDir() && !isSymlink {
 		return syscall.EISDIR
@@ -336,15 +340,22 @@ func RenameAt(oldRoot windows.Handle, oldName string, newRoot windows.Handle, ne
 // a trailing slash. The source handle pins the object through the mutation.
 func RenameAtDirectories(oldRoot windows.Handle, oldName string, newRoot windows.Handle, newName string, oldDirectory, newDirectory bool) error {
 	requireDirectory := oldDirectory || newDirectory
-	directory := -1
+	access := uint32(windows.DELETE)
 	if requireDirectory {
-		directory = 1
+		access |= windows.FILE_READ_ATTRIBUTES
 	}
-	h, err := openForMutationChecked(oldRoot, oldName, directory, windows.DELETE, requireDirectory)
+	h, err := openForMutation(oldRoot, oldName, -1, access)
 	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(h)
+	if requireDirectory {
+		// Inspect the opened leaf itself. A directory-shaped reparse point
+		// must never redirect a trailing-separator rename to its target.
+		if err := requireOrdinaryDirectory(h); err != nil {
+			return err
+		}
+	}
 	name, err := windows.UTF16FromString(newName)
 	if err != nil || len(name) > windows.MAX_PATH {
 		return syscall.EINVAL
@@ -373,41 +384,61 @@ func renameDirectoryTarget(root windows.Handle, name []uint16) error {
 	// Reuse the rename's UTF-16 name, with stack-only native metadata structs.
 	unicodeName := windows.NTUnicodeString{Length: uint16((len(name) - 1) * 2), MaximumLength: uint16(len(name) * 2), Buffer: &name[0]}
 	attrs := windows.OBJECT_ATTRIBUTES{Length: uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})),
-		RootDirectory: root, ObjectName: &unicodeName, Attributes: windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE}
+		RootDirectory: root, ObjectName: &unicodeName, Attributes: windows.OBJ_CASE_INSENSITIVE}
 	var handle windows.Handle
 	var status windows.IO_STATUS_BLOCK
 	// Keep a missing optional destination as a numeric NTSTATUS. The typed
 	// NtCreateFile wrapper boxes that expected status into a heap error.
 	result, _, _ := syscall.SyscallN(renameNtCreateFile.Addr(), uintptr(unsafe.Pointer(&handle)),
-		windows.SYNCHRONIZE, uintptr(unsafe.Pointer(&attrs)), uintptr(unsafe.Pointer(&status)), 0, 0,
+		windows.SYNCHRONIZE|windows.FILE_READ_ATTRIBUTES, uintptr(unsafe.Pointer(&attrs)), uintptr(unsafe.Pointer(&status)), 0, 0,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
-		windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
+		windows.FILE_OPEN_REPARSE_POINT|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
 	if ntStatus := windows.NTStatus(result); ntStatus != 0 {
 		if ntStatus == windows.STATUS_OBJECT_NAME_NOT_FOUND || ntStatus == windows.STATUS_NO_SUCH_FILE {
 			return nil // A directory source may be moved to a nonexistent leaf.
 		}
-		if ntStatus == windows.STATUS_NOT_A_DIRECTORY {
-			return windows.ERROR_DIRECTORY
-		}
 		return errno(ntStatus)
 	}
-	return windows.CloseHandle(handle)
+	defer windows.CloseHandle(handle)
+	return requireOrdinaryDirectory(handle)
 }
 
 func LinkAt(oldRoot windows.Handle, oldName string, newRoot windows.Handle, newName string) error {
+	if !validLinkLeaf(oldName) {
+		return windows.ERROR_INVALID_PARAMETER
+	}
 	h, err := openForMutation(oldRoot, oldName, 0, windows.FILE_WRITE_ATTRIBUTES)
+	if err == syscall.EISDIR {
+		return syscall.EPERM
+	}
 	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(h)
+	return LinkHandleAt(h, newRoot, newName)
+}
+
+// LinkHandleAt links the supplied file object into the pinned destination directory.
+func LinkHandleAt(file windows.Handle, newRoot windows.Handle, newName string) error {
+	if !validLinkLeaf(newName) {
+		return windows.ERROR_INVALID_PARAMETER
+	}
 	name, err := windows.UTF16FromString(newName)
 	if err != nil || len(name) > windows.MAX_PATH {
-		return syscall.EINVAL
+		return windows.ERROR_INVALID_PARAMETER
 	}
 	info := linkInformation{RootDirectory: newRoot, FileNameLength: uint32((len(name) - 1) * 2)}
 	copy(info.FileName[:], name)
-	err = windows.NtSetInformationFile(h, &windows.IO_STATUS_BLOCK{}, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), fileLinkInformation)
-	return errno(err)
+	err = windows.NtSetInformationFile(file, &windows.IO_STATUS_BLOCK{}, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), fileLinkInformation)
+	err = errno(err)
+	if err == syscall.EISDIR {
+		return syscall.EPERM
+	}
+	return err
+}
+
+func validLinkLeaf(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `\/:`)
 }
 
 func TargetIsDirectory(root windows.Handle, target string) bool {
@@ -471,7 +502,13 @@ func symlinkAt(target string, root windows.Handle, name string, directory bool) 
 		oa, &windows.IO_STATUS_BLOCK{}, nil, windows.FILE_ATTRIBUTE_NORMAL, 0,
 		windows.FILE_CREATE, options, 0, 0)
 	if err != nil {
-		return errno(err)
+		err = errno(err)
+		// The parent is a pinned directory and FILE_CREATE targets one
+		// leaf. A type mismatch here means that leaf already exists.
+		if err == syscall.EISDIR || err == syscall.ENOTDIR {
+			return syscall.EEXIST
+		}
+		return err
 	}
 	defer windows.CloseHandle(handle)
 	headerSize := int(unsafe.Sizeof(reparseDataBuffer{}))

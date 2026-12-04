@@ -5,10 +5,14 @@ import (
 	"errors"
 	"io"
 	"os"
+	"runtime"
 	"testing"
 )
 
 func TestDirectoryReadErrorsAreNotEndOfDirectory(t *testing.T) {
+	if runtime.Compiler == "tinygo" {
+		t.Skip("TinyGo's directory handle cannot be invalidated without closing its private DIR stream")
+	}
 	for _, operation := range []string{"enumerate", "advance-cookie"} {
 		t.Run(operation, func(t *testing.T) {
 			e := newTestPlugin(t, Config{Mounts: []Preopen{{GuestPath: "/data", HostPath: t.TempDir(), Read: true}}})
@@ -20,9 +24,10 @@ func TestDirectoryReadErrorsAreNotEndOfDirectory(t *testing.T) {
 				t.Fatalf("initial readdir=%d", result[0])
 			}
 			entry := e.fs.fds[3]
-			if err := entry.dirIter.Close(); err != nil {
+			if err := invalidateDirectory(entry.dirIter); err != nil {
 				t.Fatal(err)
 			}
+			defer func() { entry.dirIter = nil }()
 			entries, hostErr := entry.dirIter.ReadDir(1)
 			if len(entries) != 0 || hostErr == nil || errors.Is(hostErr, io.EOF) {
 				t.Fatalf("closed directory read=%v,%v; require non-EOF error with zero entries", entries, hostErr)

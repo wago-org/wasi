@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"testing"
 	"time"
 
@@ -98,6 +99,9 @@ func TestPathOpenNonblockingFIFOWriteReturnsAgain(t *testing.T) {
 // The parent owns the temporary directory so it is also removed after a timeout.
 func nonblockingFIFOChild(t *testing.T) string {
 	t.Helper()
+	if runtime.Compiler == "tinygo" {
+		t.Skip("TinyGo cannot spawn the watchdog subprocess required for blocking FIFO regressions")
+	}
 	const childEnv = "WASI_NONBLOCK_FIFO_CHILD"
 	const rootEnv = "WASI_NONBLOCK_FIFO_ROOT"
 	if os.Getenv(childEnv) == t.Name() {

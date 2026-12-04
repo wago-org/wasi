@@ -3,9 +3,11 @@ package p1_test
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	wago "github.com/wago-org/wago"
@@ -122,5 +124,23 @@ func TestProviderExecutesWithFineGrainedGuestPolicy(t *testing.T) {
 		if !errors.As(err, &exit) || exit.Code != 0 {
 			t.Fatalf("Invoke: %v", err)
 		}
+	}
+}
+
+func TestRun(t *testing.T) {
+	var out bytes.Buffer
+	err := p1.Run(context.Background(), wasiHelloWasm, p1.Config{Stdout: &out})
+	if err != nil || out.String() != "hello, wasi\n" {
+		t.Fatalf("Run = %q, %v", out.String(), err)
+	}
+}
+
+//go:embed testdata/non-command-start.wasm
+var nonCommandStart []byte
+
+func TestRunRejectsNonCommandBeforeStart(t *testing.T) {
+	err := p1.Run(context.Background(), nonCommandStart, p1.Config{})
+	if err == nil || !strings.Contains(err.Error(), "does not export _start") {
+		t.Fatalf("Run = %v, want missing _start error before the start function executes", err)
 	}
 }

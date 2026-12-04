@@ -237,6 +237,9 @@ func streamObject(entry *fdEntry, typ byte) any {
 	if entry == nil {
 		return nil
 	}
+	if entry.socket != nil {
+		return entry.socket.poll(typ)
+	}
 	if entry.file != nil {
 		return entry.file
 	}

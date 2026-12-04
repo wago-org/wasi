@@ -1,10 +1,55 @@
 package p2
 
 import (
+	"errors"
 	"io"
 	"os"
 	"testing"
 )
+
+func TestMalformedPathIsInvalid(t *testing.T) {
+	root := t.TempDir()
+	dir, err := openPreopenDirectory(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	for _, tc := range []struct {
+		name string
+		call func(string) error
+	}{
+		{"open", func(name string) error {
+			f, err := openUnderPathFlags(dir, name, hostFS.O_CREAT|hostFS.O_WRONLY, 0o600, 0)
+			if f != nil {
+				f.Close()
+			}
+			return err
+		}},
+		{"stat", func(name string) error {
+			_, err := statUnderPathFlags(dir, name, 0)
+			return err
+		}},
+		{"parent", func(name string) error {
+			f, _, err := parentUnderRaw(dir, name)
+			if f != nil {
+				f.Close()
+			}
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.call("file\x00suffix"); !errors.Is(err, hostFS.EINVAL) {
+				t.Errorf("NUL path returned %v, want EINVAL", err)
+			}
+			if err := tc.call("/file"); !errors.Is(err, hostFS.EPERM) {
+				t.Errorf("absolute path returned %v, want EPERM", err)
+			}
+		})
+	}
+	if _, err := os.Lstat(root + "/file"); !os.IsNotExist(err) {
+		t.Fatalf("malformed open created the truncated path: %v", err)
+	}
+}
 
 func TestOpenAtFollowsSymlinksAccordingToPathFlags(t *testing.T) {
 	testOpenAtPathFlags(t, openUnderPathFlags)

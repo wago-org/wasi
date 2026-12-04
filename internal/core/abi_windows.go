@@ -54,7 +54,7 @@ func platformErrno(err error) (uint64, bool) {
 	case errors.Is(err, windows.ERROR_SHARING_VIOLATION), errors.Is(err, windows.ERROR_LOCK_VIOLATION), errors.Is(err, windows.ERROR_BUSY):
 		return wasiEBusy, true
 	case errors.Is(err, windows.ERROR_NEGATIVE_SEEK):
-		return wasiESpipe, true
+		return wasiEInval, true
 	case errors.Is(err, windows.ERROR_NOT_ENOUGH_MEMORY), errors.Is(err, windows.ERROR_OUTOFMEMORY):
 		return wasiENomem, true
 	default:

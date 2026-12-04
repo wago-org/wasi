@@ -12,9 +12,11 @@ import (
 	component "github.com/wago-org/component-model"
 	wago "github.com/wago-org/wago"
 	wagoplugin "github.com/wago-org/wago/plugin"
+	"github.com/wago-org/wago/plugin/command"
 	"github.com/wago-org/wasi"
 	"github.com/wago-org/wasi/p1"
 	"github.com/wago-org/wasi/p2"
+	"github.com/wago-org/wasi/p3"
 )
 
 type pluginFunc func(*wago.Registrar) error
@@ -50,7 +52,7 @@ func selection(t *testing.T, provider wago.PluginProvider, config json.RawMessag
 
 func TestProvidersAreExplicitFreshAndCanonical(t *testing.T) {
 	first, second := Providers(), Providers()
-	want := []string{wasi.ID, p1.ID, p2.ID}
+	want := []string{wasi.ID, p1.ID, p2.ID, p3.ID}
 	if len(first) != len(want) || len(second) != len(want) {
 		t.Fatalf("provider counts = %d, %d; want %d", len(first), len(second), len(want))
 	}
@@ -69,8 +71,8 @@ func TestEachSnapshotLoadsWithExactAuthorities(t *testing.T) {
 	for _, provider := range Providers() {
 		provider := provider
 		t.Run(provider.Definition.ID, func(t *testing.T) {
-			if provider.Definition.ID == wasi.ID || provider.Definition.ID == p2.ID {
-				t.Skip("bundle dependencies and Preview 2 are covered separately")
+			if provider.Definition.ID == wasi.ID || provider.Definition.ID == p2.ID || provider.Definition.ID == p3.ID {
+				t.Skip("bundle dependencies and Component Model providers are covered separately")
 			}
 			rt := wago.NewRuntime(wago.WithGuestArguments([]string{"guest", "one"}))
 			defer rt.Close()
@@ -113,11 +115,12 @@ func TestNarrowedHostScopeFailsClosed(t *testing.T) {
 	}
 }
 
-func TestRootBundlesBothProviders(t *testing.T) {
+func TestRootBundlesAllProviders(t *testing.T) {
 	definition := wasi.Definition()
 	want := []wago.PluginRequirement{
 		{ID: p1.ID, Version: "^0.3.0"},
 		{ID: p2.ID, Version: "^0.3.0"},
+		{ID: p3.ID, Version: "^0.3.0"},
 	}
 	if !reflect.DeepEqual(definition.Requires, want) {
 		t.Fatalf("root requirements = %#v, want %#v", definition.Requires, want)
@@ -132,20 +135,79 @@ func TestCompleteBundleLoadsWithAllDependencies(t *testing.T) {
 	selections := make([]wago.PluginSelection, 0, len(providers))
 	for _, provider := range providers {
 		sel := selection(t, provider, nil)
-		if provider.Definition.ID == p2.ID {
+		if provider.Definition.ID == p2.ID || provider.Definition.ID == p3.ID {
 			sel.Contracts = []wago.ContractBinding{{
 				ID: component.Contract.ID(), Major: component.Contract.Major(), Providers: []string{component.PluginID},
 			}}
 		}
 		selections = append(selections, sel)
 	}
+	const consumerID = "example.com/wasi-test/command"
+	spec := command.Contract.Spec()
+	definition := testDefinition(consumerID)
+	definition.Consumes = []wago.ContractRequirement{{ID: spec.ID, Major: spec.Major, Mode: wago.ContractMany}}
+	var runners *wagoplugin.ManyRef[command.Runner]
+	consumer := wago.PluginProvider{
+		Definition: definition,
+		New: func() wago.Plugin {
+			return pluginFunc(func(reg *wago.Registrar) error {
+				var err error
+				runners, err = wagoplugin.Many(reg, command.Contract)
+				return err
+			})
+		},
+	}
+	consumerSelection := selection(t, consumer, nil)
+	consumerSelection.Contracts = []wago.ContractBinding{{
+		ID: spec.ID, Major: spec.Major, Providers: []string{p2.ID, p3.ID},
+	}}
+	providers = append(providers, consumer)
+	selections = append(selections, consumerSelection)
 	rt := wago.NewRuntime(wago.WithGuestArguments([]string{"guest"}))
-	defer rt.Close()
+	t.Cleanup(func() {
+		if err := rt.Close(); err != nil {
+			t.Errorf("Close(complete bundle): %v", err)
+		}
+	})
 	if err := rt.LoadPlugins(context.Background(), wago.PluginSet{Providers: providers, Selections: selections}); err != nil {
 		t.Fatalf("LoadPlugins(complete bundle): %v", err)
 	}
 	if got := len(rt.Plugins()); got != len(providers) {
 		t.Fatalf("loaded plugins = %d, want %d", got, len(providers))
+	}
+	for _, path := range []string{"../p2/testdata/rust_smoke.component.wasm", "../p3/testdata/clock.wasm"} {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			wasm, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			matches := 0
+			err = runners.With(func(services []command.Runner) error {
+				for _, runner := range services {
+					match, err := runner.Matches(wasm)
+					if err != nil {
+						return err
+					}
+					if match {
+						matches++
+						code, err := runner.RunCommand(context.Background(), wasm)
+						if err != nil {
+							return err
+						}
+						if code != 0 {
+							t.Errorf("command exit code = %d, want 0", code)
+						}
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if matches != 1 {
+				t.Errorf("matching command providers = %d, want 1", matches)
+			}
+		})
 	}
 }
 

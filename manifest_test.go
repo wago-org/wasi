@@ -11,6 +11,7 @@ import (
 	"github.com/wago-org/wasi"
 	"github.com/wago-org/wasi/p1"
 	"github.com/wago-org/wasi/p2"
+	"github.com/wago-org/wasi/p3"
 	wasiregister "github.com/wago-org/wasi/register"
 )
 
@@ -57,6 +58,7 @@ func TestManifestMatchesEveryCatalogDefinition(t *testing.T) {
 		wasi.ID: wasi.Definition(),
 		p1.ID:   p1.Definition(),
 		p2.ID:   p2.Definition(),
+		p3.ID:   p3.Definition(),
 	}
 	providers := wasiregister.Providers()
 	if len(providers) != len(canonical) {
