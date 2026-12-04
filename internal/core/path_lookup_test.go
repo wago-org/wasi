@@ -132,7 +132,7 @@ func TestPathTimestampLookupChecksParentsBeforeMutation(t *testing.T) {
 		{"missing/../file", wasiENoent}, {"file/../file", wasiENotdir}, {"sub/..", wasiOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			file, err := os.Open(filepath.Join(root, "file"))
+			file, err := os.OpenFile(filepath.Join(root, "file"), os.O_RDWR, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

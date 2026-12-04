@@ -37,6 +37,11 @@ func openAt(d *fdEntry, name string, flags int, mode uint32) (*os.File, uint64) 
 // before macOS 15 and older kernels silently ignore its numeric flag, so a
 // descriptor walk is required to preserve confinement on macOS 14.
 func openAtDarwin(d *fdEntry, name string, flags int, mode uint32, symlinks int) (*os.File, uint64) {
+	return walkAtDarwin(d, name, flags, mode, symlinks, nil)
+}
+
+// visitLeaf, when present, operates on a pinned parent and a no-follow leaf.
+func walkAtDarwin(d *fdEntry, name string, flags int, mode uint32, symlinks int, visitLeaf func(*os.File, string) uint64) (*os.File, uint64) {
 	if symlinks > 40 {
 		return nil, wasiELoop
 	}
@@ -95,33 +100,47 @@ func openAtDarwin(d *fdEntry, name string, flags int, mode uint32, symlinks int)
 				openFlags |= unix.O_NOFOLLOW
 			}
 		}
-		fd, openErr := darwinOpenat(int(current.Fd()), part, openFlags, openMode)
-		if openErr == nil {
-			next := os.NewFile(uintptr(fd), part)
-			if last {
-				_ = current.Close()
-				current = nil
-				return next, wasiOK
+		var target string
+		if last && visitLeaf != nil {
+			link, isSymlink, code := darwinReadlink(current, part)
+			if code != wasiOK {
+				return nil, code
 			}
-			if retainParents {
-				parents = append(parents, current)
-			} else {
-				_ = current.Close()
+			if !isSymlink {
+				return nil, visitLeaf(current, part)
 			}
-			current = next
-			resolved = append(resolved, part)
-			continue
-		}
+			target = link
+		} else {
+			fd, openErr := darwinOpenat(int(current.Fd()), part, openFlags, openMode)
+			if openErr == nil {
+				next := os.NewFile(uintptr(fd), part)
+				if last {
+					_ = current.Close()
+					current = nil
+					return next, wasiOK
+				}
+				if retainParents {
+					parents = append(parents, current)
+				} else {
+					_ = current.Close()
+				}
+				current = next
+				resolved = append(resolved, part)
+				continue
+			}
 
-		target, isSymlink, linkCode := darwinReadlink(current, part)
-		if linkCode != wasiOK {
-			return nil, linkCode
-		}
-		if !isSymlink {
-			return nil, capabilityErr(openErr)
-		}
-		if last && flags&(unix.O_NOFOLLOW|unix.O_SYMLINK) != 0 {
-			return nil, errno(openErr)
+			var isSymlink bool
+			var linkCode uint64
+			target, isSymlink, linkCode = darwinReadlink(current, part)
+			if linkCode != wasiOK {
+				return nil, linkCode
+			}
+			if !isSymlink {
+				return nil, capabilityErr(openErr)
+			}
+			if last && flags&(unix.O_NOFOLLOW|unix.O_SYMLINK) != 0 {
+				return nil, errno(openErr)
+			}
 		}
 		remaining := parts[i+1:]
 		resolvedName, code := darwinResolveLink(resolved, target, remaining)
@@ -134,7 +153,10 @@ func openAtDarwin(d *fdEntry, name string, flags int, mode uint32, symlinks int)
 			_ = parent.Close()
 		}
 		parents = nil
-		return openAtDarwin(d, resolvedName, flags, mode, symlinks+1)
+		return walkAtDarwin(d, resolvedName, flags, mode, symlinks+1, visitLeaf)
+	}
+	if visitLeaf != nil {
+		return nil, visitLeaf(current, ".")
 	}
 	fd, err := darwinOpenat(int(current.Fd()), ".", flags|unix.O_CLOEXEC|unix.O_NOFOLLOW, mode)
 	if err != nil {
@@ -322,6 +344,15 @@ func symlinkAt(target string, parent *os.File, name string) error {
 
 func linkAtFollow(oldDir *fdEntry, oldName string, newParent *os.File, newLeaf string) uint64 {
 	err := fileio.LinkAtBeneath(darwinLinkat, oldDir.file, oldName, newParent, newLeaf)
+	if err == unix.EINVAL || err == unix.ENOTSUP {
+		// Older kernels reject AT_RESOLVE_BENEATH on linkat. Resolve the
+		// source with pinned directory handles and use a no-follow linkat.
+		// A racing replacement cannot make this final syscall follow a link.
+		_, code := walkAtDarwin(oldDir, oldName, unix.O_RDONLY, 0, 0, func(parent *os.File, leaf string) uint64 {
+			return errno(linkAt(parent, leaf, newParent, newLeaf))
+		})
+		return code
+	}
 	if err == fileio.DarwinErrNotCapable {
 		return wasiENotcapable
 	}

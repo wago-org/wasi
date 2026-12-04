@@ -54,7 +54,7 @@ func testMetadataPathFlags(t *testing.T, stat func(*os.File, string, uint32) (os
 			if err != nil {
 				t.Fatalf("metadata lookup %q with flags %d: %v", tc.path, tc.flags, err)
 			}
-			want, err := os.Lstat(filepath.Join(root, filepath.FromSlash(tc.want)))
+			want, err := referenceMetadata(filepath.Join(root, filepath.FromSlash(tc.want)))
 			if err != nil {
 				t.Fatal(err)
 			}

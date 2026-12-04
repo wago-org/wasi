@@ -1062,7 +1062,7 @@ func commonFilesystemBindings(s *filesystemState, tag uint32, encoding filesyste
 		if e != nil {
 			return nil, e
 		}
-		i, e := n.file.Stat()
+		i, e := statFile(n.file)
 		if e != nil {
 			return fsFailure(e), nil
 		}

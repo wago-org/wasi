@@ -368,6 +368,15 @@ func TestWindowsSymbolicLinkMixedTerminalSeparators(t *testing.T) {
 			t.Errorf("symlink target file, name %q: errno %d, want ENOENT", name, result[0])
 		}
 	}
+	for _, name := range []string{"file", "sub"} {
+		mem := []byte("missing" + name)
+		result := []uint64{999}
+		e.pathSymlink(testModule{mem}, []uint64{0, 7, 3, 7, uint64(len(name))}, result)
+		if result[0] != wasiEExist {
+			t.Errorf("symlink with existing destination %q: errno %d, want EEXIST", name, result[0])
+		}
+	}
+
 }
 
 func TestWindowsUnlinkMixedTerminalSeparators(t *testing.T) {

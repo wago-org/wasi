@@ -502,7 +502,13 @@ func symlinkAt(target string, root windows.Handle, name string, directory bool) 
 		oa, &windows.IO_STATUS_BLOCK{}, nil, windows.FILE_ATTRIBUTE_NORMAL, 0,
 		windows.FILE_CREATE, options, 0, 0)
 	if err != nil {
-		return errno(err)
+		err = errno(err)
+		// The parent is a pinned directory and FILE_CREATE targets one
+		// leaf. A type mismatch here means that leaf already exists.
+		if err == syscall.EISDIR || err == syscall.ENOTDIR {
+			return syscall.EEXIST
+		}
+		return err
 	}
 	defer windows.CloseHandle(handle)
 	headerSize := int(unsafe.Sizeof(reparseDataBuffer{}))
