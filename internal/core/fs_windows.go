@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/wago-org/wasi/internal/fileio"
 	"github.com/wago-org/wasi/internal/winfs"
 	"golang.org/x/sys/windows"
 )
@@ -66,8 +67,14 @@ func openAt(d *fdEntry, name string, flags int, mode uint32) (*os.File, uint64) 
 			if existing, code := openMetadataAt(d, leaf, false); code == wasiOK {
 				info, statErr := existing.Stat()
 				_ = existing.Close()
-				if statErr == nil && !info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-					return nil, wasiENotdir
+				if statErr == nil {
+					if info.Mode()&os.ModeSymlink != 0 {
+						if flags&hostOpenNoFollow != 0 {
+							return nil, wasiELoop
+						}
+					} else if !info.IsDir() {
+						return nil, wasiENotdir
+					}
 				}
 			}
 		}
@@ -362,12 +369,32 @@ func openMetadataAt(d *fdEntry, name string, follow bool) (*os.File, uint64) {
 	return f, wasiOK
 }
 
-func directoryEntryInfo(_ *fdEntry, entry os.DirEntry) (os.FileInfo, uint64) {
-	info, err := entry.Info()
+func statOpenFile(file *os.File) (os.FileInfo, error) {
+	info, err := winfs.Stat(file)
+	if err != nil {
+		return nil, err
+	}
+	return info, nil
+}
+
+func directoryEntryInfo(parent *fdEntry, entry os.DirEntry) (os.FileInfo, uint64) {
+	file, code := openMetadataAt(parent, entry.Name(), false)
+	if code != wasiOK {
+		return nil, code
+	}
+	defer file.Close()
+	info, err := statOpenFile(file)
 	return info, errno(err)
 }
 
 func hostFileStat(info os.FileInfo) (dev, ino, nlink uint64, atim, ctim int64) {
+	if native, ok := info.(*winfs.FileInfo); ok {
+		change := native.ModTime()
+		if !native.Change.IsZero() {
+			change = native.Change
+		}
+		return native.Device, native.Inode, native.Links, native.Access.UnixNano(), change.UnixNano()
+	}
 	nlink = 1
 	atim, ctim = info.ModTime().UnixNano(), info.ModTime().UnixNano()
 	if st, ok := info.Sys().(*syscall.Win32FileAttributeData); ok {
@@ -384,7 +411,12 @@ func hostAccessTime(info os.FileInfo) time.Time {
 	return info.ModTime()
 }
 
-func hostInode(os.FileInfo) uint64 { return 0 }
+func hostInode(info os.FileInfo) uint64 {
+	if native, ok := info.(*winfs.FileInfo); ok {
+		return native.Inode
+	}
+	return 0
+}
 
 func setFileTimes(file *os.File, times []time.Time) error {
 	atime := windows.NsecToFiletime(times[0].UnixNano())
@@ -422,7 +454,14 @@ func reopenWindowsFile(file *os.File, access uint32) (windows.Handle, error) {
 
 func setHostFileFlags(entry *fdEntry, file *os.File, flags uint16) error {
 	if flags&4 != 0 {
-		return hostErrno.EINVAL
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		// The nonblocking flag has no effect on regular files or directories.
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return syscall.ENOTSUP
+		}
 	}
 	if flags&1 == entry.flags&1 {
 		return nil
@@ -461,11 +500,23 @@ func setHostFileFlags(entry *fdEntry, file *os.File, flags uint16) error {
 }
 
 func appendWriteAt(file *os.File, b []byte, _ int64) (int, error) {
-	return file.Write(b)
+	// FILE_APPEND_DATA makes the write atomic at EOF, but Windows advances
+	// the file position. WASI serializes operations on the descriptor so we
+	// can restore that position before publishing the pwrite result.
+	position, err := file.Seek(0, os.SEEK_CUR)
+	if err != nil {
+		return 0, err
+	}
+	n, writeErr := file.Write(b)
+	_, seekErr := file.Seek(position, os.SEEK_SET)
+	if writeErr != nil {
+		return n, writeErr
+	}
+	return n, seekErr
 }
 
 func writeFileAt(file *os.File, b []byte, offset int64) (int, error) {
-	return file.WriteAt(b, offset)
+	return fileio.WriteAt(file, b, offset)
 }
 
 func makeDirectoryAt(parent *os.File, name string, mode uint32) error {
@@ -476,7 +527,14 @@ func linkAt(oldParent *os.File, oldName string, newParent *os.File, newName stri
 	return winfs.LinkAt(windows.Handle(oldParent.Fd()), oldName, windows.Handle(newParent.Fd()), newName)
 }
 
-func linkAtFollow(*fdEntry, string, *os.File, string) uint64 { return wasiENotsup }
+func linkAtFollow(oldDirectory *fdEntry, oldName string, newParent *os.File, newLeaf string) uint64 {
+	source, code := openAt(oldDirectory, oldName, hostOpenReadOnly|hostOpenWriteAttributes, 0)
+	if code != wasiOK {
+		return code
+	}
+	defer source.Close()
+	return errno(winfs.LinkHandleAt(windows.Handle(source.Fd()), windows.Handle(newParent.Fd()), newLeaf))
+}
 
 func readlinkAt(parent *os.File, name string, buf []byte) (int, error) {
 	return winfs.ReadlinkAt(windows.Handle(parent.Fd()), name, buf)
@@ -522,7 +580,7 @@ func allocateFile(file *os.File, offset, length int64) error {
 }
 
 func setFileSize(file *os.File, size int64) error {
-	err := file.Truncate(size)
+	err := fileio.Truncate(file, size)
 	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		return err
 	}

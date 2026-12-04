@@ -96,7 +96,7 @@ func TestMemory32EndBoundary(t *testing.T) {
 	t.Run("poll input", func(t *testing.T) {
 		boundaryCall(t, func() {
 			clear(mem[end-48 : end])
-			e := &Plugin{cfg: Config{Clocks: newSystemClock(nil)}}
+			e := &Plugin{cfg: Config{Clocks: NewSystemClock(nil)}}
 			var result [1]uint64
 			e.pollOneoff(module, []uint64{end - 48, 64, 1, 128}, result[:])
 			if result[0] != wasiOK {
@@ -107,7 +107,7 @@ func TestMemory32EndBoundary(t *testing.T) {
 	t.Run("poll output", func(t *testing.T) {
 		boundaryCall(t, func() {
 			clear(mem[:48])
-			e := &Plugin{cfg: Config{Clocks: newSystemClock(nil)}}
+			e := &Plugin{cfg: Config{Clocks: NewSystemClock(nil)}}
 			var result [1]uint64
 			e.pollOneoff(module, []uint64{0, end - 32, 1, 128}, result[:])
 			if result[0] != wasiOK {

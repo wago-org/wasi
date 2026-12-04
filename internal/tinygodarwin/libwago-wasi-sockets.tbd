@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ x86_64-macos, arm64-macos ]
+install-name: '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets: [ x86_64-macos, arm64-macos ]
+    symbols: [ _accept, _bind, _connect, _getpeername, _getsockname, _getsockopt, _if_nametoindex, _listen, _poll, _recvfrom, _recvmsg, _sendmsg, _sendto, _setsockopt, _shutdown, _socket ]
+...

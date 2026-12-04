@@ -6,22 +6,30 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"runtime"
 	"syscall"
 	"time"
 
+	"github.com/wago-org/wasi/internal/fileio"
+	"github.com/wago-org/wasi/internal/winfs"
 	"golang.org/x/sys/windows"
 )
 
 const metadataHandleFlag = 1 << 27
 const metadataOpenFlags = metadataHandleFlag
 
+func statFile(f *os.File) (fs.FileInfo, error) {
+	info, err := winfs.Stat(f)
+	if err != nil {
+		return nil, err
+	}
+	return info, nil
+}
+
 func hostStat(info fs.FileInfo) (nlink uint64, atime, mtime, ctime time.Time, dev, ino uint64) {
 	nlink = 1
-	if native, ok := info.(windowsFileStat); ok {
-		nlink = native.links
-		if native.changeTime != 0 {
-			ctime = filetimeTime(syscall.Filetime{LowDateTime: uint32(native.changeTime), HighDateTime: uint32(native.changeTime >> 32)})
-		}
+	if native, ok := info.(*winfs.FileInfo); ok {
+		return native.Links, native.Access, native.Write, native.Change, native.Device, native.Inode
 	}
 	mtime = info.ModTime()
 	if st, ok := info.Sys().(*syscall.Win32FileAttributeData); ok {
@@ -32,15 +40,36 @@ func hostStat(info fs.FileInfo) (nlink uint64, atime, mtime, ctime time.Time, de
 }
 
 func setFileTimes(f *os.File, atime, mtime time.Time) error {
-	at, err := timeFiletime(atime)
-	if err != nil {
-		return err
+	return setFileTimeFields(f, &atime, &mtime)
+}
+
+// A nil FILETIME preserves the field in the kernel without reading and
+// rewriting a timestamp that another handle could change in the meantime.
+func setFileTimeFields(f *os.File, access, modification *time.Time) error {
+	if access == nil && modification == nil {
+		return nil
 	}
-	mt, err := timeFiletime(mtime)
-	if err != nil {
-		return err
+	var at, mt windows.Filetime
+	var accessTime, modificationTime *windows.Filetime
+	if access != nil {
+		var err error
+		at, err = timeFiletime(*access)
+		if err != nil {
+			return err
+		}
+		accessTime = &at
 	}
-	return windows.SetFileTime(windows.Handle(f.Fd()), nil, &at, &mt)
+	if modification != nil {
+		var err error
+		mt, err = timeFiletime(*modification)
+		if err != nil {
+			return err
+		}
+		modificationTime = &mt
+	}
+	err := windows.SetFileTime(windows.Handle(f.Fd()), nil, accessTime, modificationTime)
+	runtime.KeepAlive(f)
+	return err
 }
 
 const filetimeEpochSeconds = 11644473600
@@ -66,8 +95,4 @@ func filetimeTime(value syscall.Filetime) time.Time {
 		int64(ticks%filetimeTicksPerSecond)*100)
 }
 
-func setMetadataTimes(f *os.File, atime, mtime time.Time) error {
-	return setFileTimes(f, atime, mtime)
-}
-
-func syncFileData(f *os.File) error { return f.Sync() }
+func syncFileData(f *os.File) error { return fileio.Sync(f) }

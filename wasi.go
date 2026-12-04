@@ -1,6 +1,6 @@
 // Package wasi provides an experimental WASI provider bundle for Wago.
 //
-// Provider selects the Preview 1 and Preview 2 providers. Embedders that
+// Provider selects the Preview 1, Preview 2 and Preview 3 providers. Embedders that
 // intentionally bypass plugin policy can still use Imports for low-level
 // Preview 1 instantiation.
 package wasi
@@ -44,7 +44,7 @@ func Definition() wago.PluginDefinition {
 		ID:          ID,
 		Name:        "WASI",
 		Version:     "0.3.1",
-		Description: "Experimental bundle of Preview 1 and WASI 0.2 command imports.",
+		Description: "Experimental bundle of WASI Preview 1, Preview 2 and Preview 3 command hosts.",
 		Stability:   wago.Experimental,
 		Compatibility: wago.Compatibility{
 			Engines:   map[string]string{"wago": ">=0.1.0", "go": ">=1.22"},
@@ -59,6 +59,7 @@ func Definition() wago.PluginDefinition {
 		Requires: []wago.PluginRequirement{
 			{ID: "github.com/wago-org/wasi/p1", Version: "^0.3.0"},
 			{ID: "github.com/wago-org/wasi/p2", Version: "^0.3.0"},
+			{ID: "github.com/wago-org/wasi/p3", Version: "^0.3.0"},
 		},
 	}
 }

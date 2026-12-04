@@ -1,0 +1,39 @@
+//go:build linux || (darwin && !tinygo)
+
+package p2
+
+import sysunix "golang.org/x/sys/unix"
+
+func platformDup(fd int) (int, error) { return sysunix.Dup(fd) }
+
+func platformOpenat(dirfd int, path string, flags int, mode uint32) (int, error) {
+	return sysunix.Openat(dirfd, path, flags, mode)
+}
+
+func platformMkdirat(dirfd int, path string, mode uint32) error {
+	return sysunix.Mkdirat(dirfd, path, mode)
+}
+
+func platformUnlinkat(dirfd int, path string, flags int) error {
+	return sysunix.Unlinkat(dirfd, path, flags)
+}
+
+func platformRenameat(oldDirfd int, oldPath string, newDirfd int, newPath string) error {
+	return sysunix.Renameat(oldDirfd, oldPath, newDirfd, newPath)
+}
+
+func platformLinkat(oldDirfd int, oldPath string, newDirfd int, newPath string, flags int) error {
+	return sysunix.Linkat(oldDirfd, oldPath, newDirfd, newPath, flags)
+}
+
+func platformReadlinkat(dirfd int, path string, buf []byte) (int, error) {
+	return sysunix.Readlinkat(dirfd, path, buf)
+}
+
+func platformSymlinkat(target string, newDirfd int, newPath string) error {
+	return sysunix.Symlinkat(target, newDirfd, newPath)
+}
+
+func platformUtimesNanoAt(dirfd int, path string, times []sysunix.Timespec, flags int) error {
+	return sysunix.UtimesNanoAt(dirfd, path, times, flags)
+}

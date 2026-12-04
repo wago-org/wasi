@@ -38,7 +38,7 @@ func TestAllocateFileAtNonzeroOffset(t *testing.T) {
 func allocateStat(t *testing.T, file *os.File) unix.Stat_t {
 	t.Helper()
 	var st unix.Stat_t
-	if err := unix.Fstat(int(file.Fd()), &st); err != nil {
+	if err := allocateStatHost(int(file.Fd()), &st); err != nil {
 		t.Fatal(err)
 	}
 	return st
@@ -220,7 +220,7 @@ func TestAllocateFileInteriorHoleWithReservationBeyondEOF(t *testing.T) {
 	// A native reservation does not extend logical EOF and can make aggregate
 	// block counts larger than size while an interior hole remains.
 	store := unix.Fstore_t{Flags: unix.F_ALLOCATEALL, Posmode: unix.F_PEOFPOSMODE, Length: size * 4}
-	if err := unix.FcntlFstore(file.Fd(), unix.F_PREALLOCATE, &store); err != nil {
+	if err := allocateReserveHost(file.Fd(), &store); err != nil {
 		if errors.Is(err, unix.EOPNOTSUPP) {
 			t.Skip("filesystem does not support preallocation")
 		}

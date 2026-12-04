@@ -14,14 +14,14 @@ func TestWindowsStatAtReportsHardLinkCount(t *testing.T) {
 	if err := os.WriteFile(original, []byte("data"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Link(original, filepath.Join(root, "alias")); err != nil {
-		t.Fatal(err)
-	}
-	base, err := openPreopenDirectory(root, false)
+	base, err := openPreopenDirectory(root, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer base.Close()
+	if err := linkUnder(base, "original", 0, base, "alias"); err != nil {
+		t.Fatal(err)
+	}
 	info, err := statUnderPathFlags(base, "alias", 0)
 	if err != nil {
 		t.Fatal(err)

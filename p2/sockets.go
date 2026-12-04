@@ -3,6 +3,7 @@ package p2
 import (
 	"context"
 	"fmt"
+	"net/netip"
 
 	component "github.com/wago-org/component-model"
 )
@@ -18,6 +19,19 @@ const (
 )
 
 const socketAccessDenied uint32 = 1
+
+func trySocketHandlePair(table *component.HandleTable, inputTag, outputTag, firstRep uint32) (uint32, uint32, bool) {
+	input, err := table.TryNewOwn(inputTag, firstRep)
+	if err != nil {
+		return 0, 0, false
+	}
+	output, err := table.TryNewOwn(outputTag, firstRep+1)
+	if err != nil {
+		_, _ = table.TakeOwn(inputTag, input)
+		return 0, 0, false
+	}
+	return input, output, true
+}
 
 func (s *hostState) acquireNetwork() ([]component.Value, error) {
 	s.mu.Lock()
@@ -41,11 +55,9 @@ func (s *hostState) releaseNetwork(rep uint32) {
 	s.mu.Unlock()
 }
 
-// socketOptions deliberately contains no net.Conn, net.Dialer, listener, or
-// resolver. It implements the socket capability boundary while networking is
-// disabled: attempts become ordinary WASI access-denied results, not missing
-// import traps and not ambient host network access.
-func socketOptions(s *hostState) []component.Option {
+// socketOptions registers only the networking capabilities granted by the
+// application. Socket creation is denied by default.
+func socketOptions(s *hostState, fs *filesystemState, resolver func(context.Context, string) ([]netip.Addr, error), policy SocketPolicy) []component.Option {
 	instanceNetwork := func(context.Context, []component.Value) ([]component.Value, error) {
 		return s.acquireNetwork()
 	}
@@ -59,6 +71,25 @@ func socketOptions(s *hostState) []component.Option {
 	zeroValue := func(context.Context, []component.Value) ([]component.Value, error) {
 		return []component.Value{uint32(0)}, nil
 	}
+	tcpCreate, udpCreate := component.HostFunc(denied), component.HostFunc(denied)
+	var tcpMethods, udpMethods map[string]component.HostFunc
+	var socketDtors []component.Option
+	resultFallback := component.HostFunc(denied)
+	if policy != nil {
+		var tcpDtor component.Option
+		tcpCreate, tcpMethods, tcpDtor = tryTCPMethod(policy, s, fs)
+		udpCreate, udpMethods, socketDtors = udpHosts(s, policy)
+		socketDtors = append(socketDtors, tcpDtor)
+		resultFallback = func(context.Context, []component.Value) ([]component.Value, error) {
+			return socketFailure(netUnsupported), nil
+		}
+	}
+	method := func(table map[string]component.HostFunc, name string, fallback component.HostFunc) component.HostFunc {
+		if host := table[name]; host != nil {
+			return host
+		}
+		return fallback
+	}
 	opts := []component.Option{
 		component.WithResourceTag(ifaceNetwork, "network", networkResource),
 		component.WithHostResourceDtor(networkResource, func(_ context.Context, rep uint32) error {
@@ -67,14 +98,13 @@ func socketOptions(s *hostState) []component.Option {
 		}),
 		component.WithResourceTag("wasi:sockets/tcp@0.2.0", "tcp-socket", tcpSocketResource),
 		component.WithResourceTag("wasi:sockets/udp@0.2.0", "udp-socket", udpSocketResource),
-		component.WithResourceTag(ifaceIPNameLookup, "resolve-address-stream", resolveStreamResource),
 		component.WithResourceTag(ifaceUDP, "incoming-datagram-stream", incomingDatagramResource),
 		component.WithResourceTag(ifaceUDP, "outgoing-datagram-stream", outgoingDatagramResource),
 		custom(ifaceInstanceNetwork, "instance-network", instanceNetwork, func(t *component.TypeTable) component.FuncDesc { return t.Func(nil, t.Own(networkResource)) }),
-		custom(ifaceTCPCreate, "create-tcp-socket", denied, createTCPSocketDesc),
-		custom(ifaceUDPCreate, "create-udp-socket", denied, createUDPSocketDesc),
-		custom(ifaceIPNameLookup, "resolve-addresses", denied, resolveAddressesDesc),
+		custom(ifaceTCPCreate, "create-tcp-socket", tcpCreate, createTCPSocketDesc),
+		custom(ifaceUDPCreate, "create-udp-socket", udpCreate, createUDPSocketDesc),
 	}
+	opts = append(opts, socketDtors...)
 	for _, spec := range []struct {
 		name string
 		desc func(*component.TypeTable) component.FuncDesc
@@ -82,21 +112,20 @@ func socketOptions(s *hostState) []component.Option {
 		{"start-bind", tcpStartBindDesc}, {"finish-bind", sockEmptyMethod(tcpSocketResource)}, {"start-connect", tcpStartConnectDesc}, {"finish-connect", tcpFinishConnectDesc}, {"start-listen", sockEmptyMethod(tcpSocketResource)}, {"finish-listen", sockEmptyMethod(tcpSocketResource)}, {"accept", tcpAcceptDesc}, {"local-address", sockAddressMethod(tcpSocketResource)}, {"remote-address", sockAddressMethod(tcpSocketResource)},
 		{"set-listen-backlog-size", sockSetter(tcpSocketResource, "u64")}, {"keep-alive-enabled", sockScalarResult(tcpSocketResource, "bool")}, {"set-keep-alive-enabled", sockSetter(tcpSocketResource, "bool")}, {"keep-alive-idle-time", sockScalarResult(tcpSocketResource, "u64")}, {"set-keep-alive-idle-time", sockSetter(tcpSocketResource, "u64")}, {"keep-alive-interval", sockScalarResult(tcpSocketResource, "u64")}, {"set-keep-alive-interval", sockSetter(tcpSocketResource, "u64")}, {"keep-alive-count", sockScalarResult(tcpSocketResource, "u32")}, {"set-keep-alive-count", sockSetter(tcpSocketResource, "u32")}, {"hop-limit", sockScalarResult(tcpSocketResource, "u8")}, {"set-hop-limit", sockSetter(tcpSocketResource, "u8")}, {"receive-buffer-size", sockScalarResult(tcpSocketResource, "u64")}, {"set-receive-buffer-size", sockSetter(tcpSocketResource, "u64")}, {"send-buffer-size", sockScalarResult(tcpSocketResource, "u64")}, {"set-send-buffer-size", sockSetter(tcpSocketResource, "u64")}, {"shutdown", tcpShutdownDesc},
 	} {
-		opts = append(opts, custom(ifaceTCP, "[method]tcp-socket."+spec.name, denied, spec.desc))
+		opts = append(opts, custom(ifaceTCP, "[method]tcp-socket."+spec.name, method(tcpMethods, spec.name, resultFallback), spec.desc))
 	}
-	opts = append(opts, custom(ifaceTCP, "[method]tcp-socket.is-listening", falseValue, sockBoolMethod(tcpSocketResource)), custom(ifaceTCP, "[method]tcp-socket.address-family", zeroValue, sockFamilyMethod(tcpSocketResource)), custom(ifaceTCP, "[method]tcp-socket.subscribe", unreachable, sockSubscribe(tcpSocketResource)))
+	opts = append(opts, custom(ifaceTCP, "[method]tcp-socket.is-listening", method(tcpMethods, "is-listening", falseValue), sockBoolMethod(tcpSocketResource)), custom(ifaceTCP, "[method]tcp-socket.address-family", method(tcpMethods, "address-family", zeroValue), sockFamilyMethod(tcpSocketResource)), custom(ifaceTCP, "[method]tcp-socket.subscribe", method(tcpMethods, "subscribe", unreachable), sockSubscribe(tcpSocketResource)))
 	for _, spec := range []struct {
 		name string
 		desc func(*component.TypeTable) component.FuncDesc
 	}{
 		{"start-bind", udpStartBindDesc}, {"finish-bind", sockEmptyMethod(udpSocketResource)}, {"stream", udpStreamDesc}, {"local-address", sockAddressMethod(udpSocketResource)}, {"remote-address", sockAddressMethod(udpSocketResource)}, {"unicast-hop-limit", sockScalarResult(udpSocketResource, "u8")}, {"set-unicast-hop-limit", sockSetter(udpSocketResource, "u8")}, {"receive-buffer-size", sockScalarResult(udpSocketResource, "u64")}, {"set-receive-buffer-size", sockSetter(udpSocketResource, "u64")}, {"send-buffer-size", sockScalarResult(udpSocketResource, "u64")}, {"set-send-buffer-size", sockSetter(udpSocketResource, "u64")},
 	} {
-		opts = append(opts, custom(ifaceUDP, "[method]udp-socket."+spec.name, denied, spec.desc))
+		opts = append(opts, custom(ifaceUDP, "[method]udp-socket."+spec.name, method(udpMethods, spec.name, resultFallback), spec.desc))
 	}
-	opts = append(opts, custom(ifaceUDP, "[method]udp-socket.address-family", zeroValue, sockFamilyMethod(udpSocketResource)), custom(ifaceUDP, "[method]udp-socket.subscribe", unreachable, sockSubscribe(udpSocketResource)))
-	opts = append(opts, custom(ifaceUDP, "[method]incoming-datagram-stream.receive", denied, udpReceiveDesc), custom(ifaceUDP, "[method]incoming-datagram-stream.subscribe", unreachable, sockSubscribe(incomingDatagramResource)), custom(ifaceUDP, "[method]outgoing-datagram-stream.check-send", denied, sockScalarResult(outgoingDatagramResource, "u64")), custom(ifaceUDP, "[method]outgoing-datagram-stream.send", denied, udpSendDesc), custom(ifaceUDP, "[method]outgoing-datagram-stream.subscribe", unreachable, sockSubscribe(outgoingDatagramResource)))
-	opts = append(opts, custom(ifaceIPNameLookup, "[method]resolve-address-stream.resolve-next-address", denied, resolveNextDesc), custom(ifaceIPNameLookup, "[method]resolve-address-stream.subscribe", unreachable, sockSubscribe(resolveStreamResource)))
-	return opts
+	opts = append(opts, custom(ifaceUDP, "[method]udp-socket.address-family", method(udpMethods, "address-family", zeroValue), sockFamilyMethod(udpSocketResource)), custom(ifaceUDP, "[method]udp-socket.subscribe", method(udpMethods, "subscribe", unreachable), sockSubscribe(udpSocketResource)))
+	opts = append(opts, custom(ifaceUDP, "[method]incoming-datagram-stream.receive", method(udpMethods, "receive", resultFallback), udpReceiveDesc), custom(ifaceUDP, "[method]incoming-datagram-stream.subscribe", method(udpMethods, "incoming-subscribe", unreachable), sockSubscribe(incomingDatagramResource)), custom(ifaceUDP, "[method]outgoing-datagram-stream.check-send", method(udpMethods, "check-send", resultFallback), sockScalarResult(outgoingDatagramResource, "u64")), custom(ifaceUDP, "[method]outgoing-datagram-stream.send", method(udpMethods, "send", resultFallback), udpSendDesc), custom(ifaceUDP, "[method]outgoing-datagram-stream.subscribe", method(udpMethods, "outgoing-subscribe", unreachable), sockSubscribe(outgoingDatagramResource)))
+	return append(opts, nameLookupOptions(s, resolver)...)
 }
 
 func socketErrorCode(t *component.TypeTable) component.TypeRef {

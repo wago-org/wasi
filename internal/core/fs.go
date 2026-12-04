@@ -14,6 +14,7 @@ import (
 	"time"
 
 	wago "github.com/wago-org/wago"
+	"github.com/wago-org/wasi/internal/fileio"
 )
 
 const maxInt64Value = uint64(^uint64(0) >> 1)
@@ -44,11 +45,23 @@ type fdEntry struct {
 	root       string
 	preopen    string
 	flags      uint16
+	socketType byte
+	socket     socketDescriptor
 	rights     uint64
 	inheriting uint64
 	dirIter    *os.File
 	dirCookie  uint64
 	dirIssued  uint64
+}
+
+func (f *fdEntry) closeFile() error {
+	if f.socket != nil {
+		return f.socket.Close()
+	}
+	if f.file != nil {
+		return f.file.Close()
+	}
+	return nil
 }
 
 func (e *Plugin) resetFS() {
@@ -172,6 +185,25 @@ func (e *Plugin) makeFS(strict bool) (*fsState, error) {
 		s.nextFD++
 		s.fds[fd] = &fdEntry{file: f, mount: host, root: root, preopen: name, rights: mount.rights, inheriting: mount.inherited}
 	}
+	for i := range len(e.cfg.Sockets) + len(e.cfg.SocketHandles) {
+		if uint32(len(s.fds)) >= maxFDs {
+			closeFS(s)
+			return nil, fmt.Errorf("wasi: preopened sockets exceed maxOpenFiles %d", maxFDs)
+		}
+		var entry *fdEntry
+		var err error
+		if i < len(e.cfg.Sockets) {
+			entry, err = openSocketEntry(e.cfg.Sockets[i])
+		} else {
+			entry, err = openSocketHandle(e.cfg.SocketHandles[i-len(e.cfg.Sockets)])
+		}
+		if err != nil {
+			closeFS(s)
+			return nil, fmt.Errorf("wasi: preopen socket %d: %w", i, err)
+		}
+		s.fds[s.nextFD] = entry
+		s.nextFD++
+	}
 	return s, nil
 }
 
@@ -229,9 +261,7 @@ func closeFS(state *fsState) {
 		if entry.dirIter != nil {
 			_ = entry.dirIter.Close()
 		}
-		if entry.file != nil {
-			_ = entry.file.Close()
-		}
+		_ = entry.closeFile()
 	}
 	state.fds = nil
 }
@@ -518,7 +548,7 @@ func (e *Plugin) syncFD(fd uint32, right uint64, r []uint64) {
 		code = require(f, right)
 	}
 	if code == 0 && f.file != nil {
-		code = errno(f.file.Sync())
+		code = errno(fileio.Sync(f.file))
 	}
 	r[0] = code
 }
@@ -543,7 +573,11 @@ func (e *Plugin) fdFdstatSetFlags(_ wago.HostModule, p, r []uint64) {
 		if hostFile == nil {
 			hostFile, _ = f.writer.(*os.File)
 		}
-		if hostFile != nil {
+		if f.socketType != 0 {
+			if flags&^uint16(4) != 0 {
+				code = wasiENotsup
+			}
+		} else if hostFile != nil {
 			code = errno(setHostFileFlags(f, hostFile, flags))
 		} else if flags != 0 {
 			code = wasiENotsup
@@ -572,7 +606,7 @@ func (e *Plugin) fdFilestatGet(m wago.HostModule, p, r []uint64) {
 	if code == 0 {
 		code = require(f, rightFDFilestatGet)
 	}
-	if code == 0 && f.file == nil {
+	if code == 0 && (f.file == nil || f.socket != nil) {
 		// Match fdFdstatGet without inspecting or taking ownership of the
 		// caller's reader/writer. Renumbered streams have the same metadata.
 		mem, ptr := m.Memory(), uint64(uint32(p[1]))
@@ -582,17 +616,24 @@ func (e *Plugin) fdFilestatGet(m wago.HostModule, p, r []uint64) {
 			stat := mem[ptr : ptr+64]
 			clear(stat)
 			stat[16] = filetypeCharacterDevice
+			if f.socketType != 0 {
+				stat[16] = f.socketType
+			}
 			binary.LittleEndian.PutUint64(stat[24:], 1)
 		}
 		r[0] = code
 		return
 	}
 	if code == 0 {
-		st, err := f.file.Stat()
+		st, err := statOpenFile(f.file)
 		if err != nil {
 			code = errno(err)
 		} else {
-			code = writeFilestat(m.Memory(), uint32(p[1]), st)
+			mem, ptr := m.Memory(), uint32(p[1])
+			code = writeFilestat(mem, ptr, st)
+			if code == wasiOK && f.socketType != 0 {
+				mem[ptr+16] = f.socketType
+			}
 		}
 	}
 	r[0] = code
@@ -659,7 +700,7 @@ func (e *Plugin) fdFilestatSetTimes(_ wago.HostModule, p, r []uint64) {
 		code = wasiEBadf
 	}
 	if code == 0 {
-		st, err := f.file.Stat()
+		st, err := statOpenFile(f.file)
 		if err != nil {
 			code = errno(err)
 		} else {
@@ -706,7 +747,7 @@ func (e *Plugin) readAt(m wago.HostModule, p, r []uint64) {
 		if code != 0 {
 			break
 		}
-		n, err := f.file.ReadAt(b, off)
+		n, err := fileio.ReadAt(f.file, b, off)
 		total += uint32(n)
 		off += int64(n)
 		if err != nil && err != io.EOF {
@@ -803,10 +844,10 @@ func (e *Plugin) fdReaddir(m wago.HostModule, p, r []uint64) {
 		var info os.FileInfo
 		var err error
 		if i == 0 {
-			info, err = f.file.Stat()
+			info, err = statOpenFile(f.file)
 		} else if i == 1 {
 			name = ".."
-			info, err = f.file.Stat()
+			info, err = statOpenFile(f.file)
 		} else {
 			entries, readErr := f.dirIter.ReadDir(1)
 			if readErr != nil {
@@ -925,9 +966,7 @@ func (e *Plugin) fdRenumber(_ wago.HostModule, p, r []uint64) {
 			if old.dirIter != nil {
 				_ = old.dirIter.Close()
 			}
-			if old.file != nil {
-				_ = old.file.Close()
-			}
+			_ = old.closeFile()
 		}
 		e.fs.fds[to] = f
 		delete(e.fs.fds, from)
@@ -1003,7 +1042,7 @@ func (e *Plugin) pathFilestatGet(m wago.HostModule, p, r []uint64) {
 		code = openCode
 		if code == 0 {
 			var err error
-			st, err = f.Stat()
+			st, err = statOpenFile(f)
 			_ = f.Close()
 			if err != nil {
 				code = errno(err)
@@ -1037,7 +1076,7 @@ func (e *Plugin) pathFilestatSetTimes(m wago.HostModule, p, r []uint64) {
 			f, openCode := openPathTimesAt(d, name)
 			code = openCode
 			if code == 0 {
-				st, err := f.Stat()
+				st, err := statOpenFile(f)
 				if err != nil {
 					code = errno(err)
 				} else if trailingSlash && !st.IsDir() {
@@ -1064,7 +1103,7 @@ func (e *Plugin) pathFilestatSetTimes(m wago.HostModule, p, r []uint64) {
 				f, openCode := openMetadataAt(d, name, false)
 				code = openCode
 				if code == 0 {
-					st, err := f.Stat()
+					st, err := statOpenFile(f)
 					_ = f.Close()
 					if err != nil {
 						code = errno(err)
@@ -1154,7 +1193,7 @@ func (e *Plugin) pathOpen(m wago.HostModule, p, r []uint64) {
 	if code == 0 && (p[1]&^uint64(1) != 0 || p[4]&^uint64(15) != 0 || p[7]&^uint64(31) != 0) {
 		code = wasiEInval
 	}
-	if code == 0 && (fdflags&0x1a != 0 || fdflags&4 != 0 && hostOpenNonblock == 0) {
+	if code == 0 && fdflags&0x1a != 0 {
 		code = wasiENotsup
 	}
 	if code == 0 && (rights&^d.inheriting != 0 || inheriting&^d.inheriting != 0) {
@@ -1240,6 +1279,9 @@ func (e *Plugin) pathOpen(m wago.HostModule, p, r []uint64) {
 		}
 		if code == 0 && st.IsDir() && write {
 			code = wasiEIsdir
+		}
+		if code == 0 && hostOpenNonblock == 0 && fdflags&4 != 0 && !st.IsDir() && !st.Mode().IsRegular() {
+			code = wasiENotsup
 		}
 		if code == 0 && st.IsDir() {
 			rights &= directoryRights
@@ -1459,15 +1501,3 @@ func (e *Plugin) pathSymlink(m wago.HostModule, p, r []uint64) {
 
 func (e *Plugin) schedYield(_ wago.HostModule, _, r []uint64) { r[0] = wasiOK }
 func (e *Plugin) procRaise(_ wago.HostModule, _, r []uint64)  { r[0] = wasiENotsup }
-
-func (e *Plugin) sockAccept(_ wago.HostModule, _, r []uint64)   { r[0] = wasiENotsup }
-func (e *Plugin) sockRecv(_ wago.HostModule, p, r []uint64)     { e.unsupportedSocket(p, r) }
-func (e *Plugin) sockSend(_ wago.HostModule, p, r []uint64)     { e.unsupportedSocket(p, r) }
-func (e *Plugin) sockShutdown(_ wago.HostModule, p, r []uint64) { e.unsupportedSocket(p, r) }
-func (e *Plugin) unsupportedSocket(p, r []uint64) {
-	if _, code := e.entry(uint32(p[0])); code != 0 {
-		r[0] = code
-	} else {
-		r[0] = wasiENotsock
-	}
-}

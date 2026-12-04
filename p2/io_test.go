@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,65 @@ import (
 type blockingReader struct{ release <-chan struct{} }
 
 func (r blockingReader) Read([]byte) (int, error) { <-r.release; return 0, errors.New("released") }
+
+func TestOwnedStreamRollsBackOnHandleAllocationFailure(t *testing.T) {
+	wasm, err := os.ReadFile("testdata/http.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	err = WithInstance(ctx, rt, wasm, Config{}, func(in *component.Instance) error {
+		table := in.Resources()
+		if err := table.SetLimit(1); err != nil {
+			return err
+		}
+		existing, err := table.TryNewOwn(inputStreamResource, 999)
+		if err != nil {
+			return err
+		}
+		state := &filesystemState{resources: table, limits: Limits{MaxStreams: 1}}
+		drops := 0
+		stream := &fileStream{read: true, onDrop: func() { drops++ }}
+		if handle, err := state.addOwnedStream(inputStreamResource, stream); handle != 0 || err == nil {
+			t.Fatalf("allocating above the handle limit = %d, %v", handle, err)
+		}
+		if len(state.streams) != 0 || drops != 1 {
+			t.Fatalf("allocation rollback left %d streams and called drop %d times", len(state.streams), drops)
+		}
+		file, err := os.Open("testdata/http.wasm")
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		if _, err := state.addOwnedStream(inputStreamResource, &fileStream{file: file, read: true}); err == nil {
+			t.Fatal("file stream unexpectedly obtained a handle")
+		}
+		var firstByte [1]byte
+		if _, err := file.Read(firstByte[:]); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("reading after failed file stream allocation returned %v, want a closed file", err)
+		}
+		if _, err := table.TakeOwn(inputStreamResource, existing); err != nil {
+			return err
+		}
+		handle, err := state.addOwnedStream(inputStreamResource, stream)
+		if err != nil {
+			return err
+		}
+		rep, err := table.TakeOwn(inputStreamResource, handle)
+		if err != nil {
+			return err
+		}
+		return state.dropStream(rep)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestOptionsDoesNotPreconsumeStdin(t *testing.T) {
 	release := make(chan struct{})

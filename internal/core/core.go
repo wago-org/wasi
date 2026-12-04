@@ -38,6 +38,7 @@ const (
 	CapProcessExit     wago.Capability = "wasi.process.exit"
 	CapPoll            wago.Capability = "wasi.poll"
 	CapSchedulerYield  wago.Capability = "wasi.scheduler.yield"
+	CapSocket          wago.Capability = "wasi.socket"
 	CapUnsupported     wago.Capability = "wasi.unsupported"
 )
 
@@ -63,6 +64,11 @@ type Config struct {
 	Rand           io.Reader       // random source for random_get
 	// Mounts is the rights-aware preopen configuration. No rights are implied.
 	Mounts []Preopen
+	// Sockets open host socket descriptors owned by each guest instance.
+	// They are numbered consecutively after stdio and filesystem preopens.
+	Sockets []SocketOpener
+	// SocketHandles opens native socket descriptors after Sockets.
+	SocketHandles []SocketHandleOpener
 	// MaxOpenFiles bounds the host descriptors owned by one guest instance,
 	// including stdio and preopens. Zero uses the secure default of 1024.
 	MaxOpenFiles uint32
@@ -71,6 +77,14 @@ type Config struct {
 	MaxIOVecs               uint32
 	MaxSubscriptionsPerPoll uint32
 }
+
+// SocketOpener returns a fresh socket descriptor. It transfers ownership to
+// the guest instance. Set this only when the guest should use that socket.
+type SocketOpener func() (*os.File, error)
+
+// SocketHandleOpener transfers an owned native socket on success. Return a
+// Winsock SOCKET on Windows or a file descriptor on Linux and macOS.
+type SocketHandleOpener func() (uintptr, error)
 
 // Preopen grants explicit filesystem rights beneath one host directory.
 type Preopen struct {
@@ -226,6 +240,16 @@ func Imports(module string, cfg Config) *wago.Imports {
 	e.resetFS()
 	_ = e.initFS(false) // raw imports cannot report mount initialization errors
 	return e.Imports()
+}
+
+// NewImports establishes all configured preopens and returns their cleanup.
+func NewImports(module string, cfg Config) (*wago.Imports, func(), error) {
+	e := &Plugin{module: module, cfg: cloneConfig(cfg)}
+	e.resetFS()
+	if err := e.initFS(true); err != nil {
+		return nil, nil, err
+	}
+	return e.Imports(), e.closeAll, nil
 }
 
 func (e *Plugin) Imports() *wago.Imports {
@@ -463,6 +487,7 @@ var guestCapabilities = []guestCapability{
 	{CapProcessExit, "terminate guest execution with a status code"},
 	{CapPoll, "wait for descriptor and clock events"},
 	{CapSchedulerYield, "yield guest execution"},
+	{CapSocket, "use explicitly supplied host sockets"},
 	{CapUnsupported, "call unsupported Preview 1 compatibility stubs"},
 }
 
@@ -548,10 +573,10 @@ var importBindings = [...]binding{
 	{"path_unlink_file", dispatchpathUnlinkFile, 4, true, CapPathWrite, "unlink a file"},
 	{"poll_oneoff", dispatchpollOneoff, 0, true, CapPoll, "wait for events"},
 	{"proc_raise", dispatchprocRaise, 1, true, CapUnsupported, "raise a signal (unsupported)"},
-	{"sock_accept", dispatchsockAccept, 4, true, CapUnsupported, "accept a socket (unsupported)"},
-	{"sock_recv", dispatchsockRecv, 15, true, CapUnsupported, "receive from a socket (unsupported)"},
-	{"sock_send", dispatchsockSend, 11, true, CapUnsupported, "send to a socket (unsupported)"},
-	{"sock_shutdown", dispatchsockShutdown, 3, true, CapUnsupported, "shut down a socket (unsupported)"},
+	{"sock_accept", dispatchsockAccept, 4, true, CapSocket, "accept a socket"},
+	{"sock_recv", dispatchsockRecv, 15, true, CapSocket, "receive from a socket"},
+	{"sock_send", dispatchsockSend, 11, true, CapSocket, "send to a socket"},
+	{"sock_shutdown", dispatchsockShutdown, 3, true, CapSocket, "shut down a socket"},
 }
 
 func validatePluginConfig(raw json.RawMessage) error {
@@ -803,7 +828,7 @@ func validateConfigJSON(raw []byte) error {
 func configFromPluginConfig(cfg pluginConfig) (Config, error) {
 	resolved := Config{
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
-		Clocks: newSystemClock(nil), Context: context.Background(),
+		Clocks: NewSystemClock(nil), Context: context.Background(),
 		MaxOpenFiles: 1024, MaxIOVecs: 1024, MaxSubscriptionsPerPoll: 1024,
 	}
 	if err := applyInputMode(&resolved, cfg.Stdin); err != nil {
@@ -890,8 +915,10 @@ func cloneConfig(cfg Config) Config {
 	cfg.Args = append([]string(nil), cfg.Args...)
 	cfg.Env = append([]string(nil), cfg.Env...)
 	cfg.Mounts = append([]Preopen(nil), cfg.Mounts...)
+	cfg.Sockets = append([]SocketOpener(nil), cfg.Sockets...)
+	cfg.SocketHandles = append([]SocketHandleOpener(nil), cfg.SocketHandles...)
 	if cfg.Clocks == nil {
-		cfg.Clocks = newSystemClock(nil)
+		cfg.Clocks = NewSystemClock(nil)
 	}
 	if cfg.Context == nil {
 		cfg.Context = context.Background()
@@ -972,6 +999,11 @@ func (e *Plugin) fdWrite(m wago.HostModule, p, r []uint64) {
 		r[0] = wasiEFault
 		return
 	}
+	if f.socketType != 0 {
+		n, err := socketSend(e.fs.pollCtx, f, bufs)
+		r[0] = socketIOCount(mem, nwrittenPtr, n, err)
+		return
+	}
 	var total uint32
 	var writeErr error
 	for _, buf := range bufs {
@@ -1034,6 +1066,11 @@ func (e *Plugin) fdRead(m wago.HostModule, p, r []uint64) {
 		r[0] = wasiEFault
 		return
 	}
+	if f.socketType != 0 {
+		n, _, err := socketRecv(e.fs.pollCtx, f, bufs, 0)
+		r[0] = socketIOCount(mem, nreadPtr, n, err)
+		return
+	}
 	var total uint32
 	var readErr error
 	if in != nil {
@@ -1080,11 +1117,9 @@ func (e *Plugin) fdClose(_ wago.HostModule, p, r []uint64) {
 			code = errno(f.dirIter.Close())
 			f.dirIter = nil
 		}
-		if f.file != nil {
-			closeCode := errno(f.file.Close())
-			if code == 0 {
-				code = closeCode
-			}
+		closeCode := errno(f.closeFile())
+		if code == 0 {
+			code = closeCode
 		}
 		delete(e.fs.fds, fd)
 	}
@@ -1139,7 +1174,9 @@ func (e *Plugin) fdFdstatGet(m wago.HostModule, p, r []uint64) {
 	for i := uint32(0); i < 24; i++ {
 		mem[buf+i] = 0
 	}
-	if f.file == nil {
+	if f.socketType != 0 {
+		mem[buf] = f.socketType
+	} else if f.file == nil {
 		mem[buf] = filetypeCharacterDevice
 	} else if st, err := f.file.Stat(); err != nil {
 		r[0] = errno(err)

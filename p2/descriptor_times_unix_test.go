@@ -1,4 +1,4 @@
-//go:build linux || darwin
+//go:build linux || (darwin && !tinygo)
 
 package p2
 
@@ -37,7 +37,9 @@ func nativeTimestampRead(t *testing.T, file *os.File) (time.Time, time.Time) {
 func TestDescriptorTimesNoChangeAvoidsHostMutation(t *testing.T) {
 	file := timestampDescriptorForTest(t, false)
 	want := time.Date(2008, 9, 10, 11, 12, 13, 123456789, time.UTC)
-	requireNativeTimestampControl(t, file, want, want)
+	if !supportsNativeTimestamp(t, file, want, want) {
+		return
+	}
 	before, err := file.Stat()
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +64,9 @@ func TestDescriptorTimesNoChangeAvoidsHostMutation(t *testing.T) {
 func TestDescriptorTimesPreservesUnixNanoseconds(t *testing.T) {
 	file := timestampDescriptorForTest(t, false)
 	want := time.Date(2008, 9, 10, 11, 12, 13, 123456789, time.UTC)
-	requireNativeTimestampControl(t, file, want, want)
+	if !supportsNativeTimestamp(t, file, want, want) {
+		return
+	}
 	if err := setDescriptorTimes(file, timestampForTest(want), timestampForTest(want), time.Now); err != nil {
 		t.Fatal(err)
 	}

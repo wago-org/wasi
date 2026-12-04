@@ -17,6 +17,11 @@ type InputStream interface {
 	WaitReadable(context.Context) error
 }
 
+type eofInput struct{}
+
+func (eofInput) TryRead([]byte) (int, error)        { return 0, io.EOF }
+func (eofInput) WaitReadable(context.Context) error { return nil }
+
 // OutputStream is the nonblocking host-side contract used by WASI streams.
 // CheckWrite grants the maximum number of bytes accepted by the next TryWrite.
 type OutputStream interface {
@@ -26,12 +31,24 @@ type OutputStream interface {
 	WaitWritable(context.Context) error
 }
 
+type discardOutput struct{}
+
+func (discardOutput) CheckWrite() (uint64, error)        { return maxIOSize, nil }
+func (discardOutput) TryWrite([]byte) error              { return nil }
+func (discardOutput) BeginFlush() error                  { return nil }
+func (discardOutput) WaitWritable(context.Context) error { return nil }
+
 // ErrWouldBlock reports that a nonblocking stream operation is not ready.
 var ErrWouldBlock = errors.New("wasi p2: operation would block")
 
+const inputBufferSize = 64 << 10
+
+var inputBuffers = sync.Pool{New: func() any { return new([inputBufferSize]byte) }}
+
 type readResult struct {
-	b   []byte
-	err error
+	b      []byte
+	buffer *[inputBufferSize]byte
+	err    error
 }
 
 type pendingInputRead struct {
@@ -51,7 +68,7 @@ type asyncInput struct {
 
 func newInput(r io.Reader) InputStream {
 	if r == nil {
-		return &asyncInput{closed: true}
+		return eofInput{}
 	}
 	if in, ok := r.(InputStream); ok {
 		return in
@@ -70,14 +87,18 @@ func (s *asyncInput) start() {
 	read := &pendingInputRead{ready: make(chan struct{})}
 	s.waiting = read
 	go func() {
-		buf := make([]byte, 64<<10)
-		n, err := s.r.Read(buf)
-		if n > 0 {
-			buf = buf[:n]
-		} else {
-			buf = nil
+		buffer := inputBuffers.Get().(*[inputBufferSize]byte)
+		n, err := s.r.Read(buffer[:])
+		switch {
+		case n < 0 || n > len(buffer):
+			inputBuffers.Put(buffer)
+			read.result.err = fmt.Errorf("wasi p2: invalid read count %d", n)
+		case n == 0:
+			inputBuffers.Put(buffer)
+			read.result.err = err
+		default:
+			read.result = readResult{b: buffer[:n], buffer: buffer, err: err}
 		}
-		read.result = readResult{b: buf, err: err}
 		// Publishing the result before closing the channel wakes every waiter.
 		// The close also orders their reads of the completed result.
 		close(read.ready)
@@ -94,6 +115,17 @@ func (s *asyncInput) collect() {
 		s.waiting = nil
 	default:
 	}
+}
+
+func (s *asyncInput) ready() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.collect()
+	if s.result != nil || s.closed {
+		return true
+	}
+	s.start()
+	return false
 }
 
 // pendingReadError reports readiness without consuming an error that must be
@@ -135,6 +167,10 @@ func (s *asyncInput) TryRead(dst []byte) (int, error) {
 	s.result.b = s.result.b[n:]
 	if len(s.result.b) != 0 {
 		return n, nil
+	}
+	if s.result.buffer != nil {
+		inputBuffers.Put(s.result.buffer)
+		s.result.b, s.result.buffer = nil, nil
 	}
 	err := s.result.err
 	if err != nil && (errors.Is(err, io.EOF) || n == 0) {
@@ -282,8 +318,8 @@ func (s *pollSafeOutput) pollWait(ctx context.Context) error {
 }
 
 func newOutput(w io.Writer) OutputStream {
-	if w == nil {
-		w = io.Discard
+	if w == nil || w == io.Discard {
+		return discardOutput{}
 	}
 	if out, ok := w.(OutputStream); ok {
 		return out
@@ -426,6 +462,9 @@ func (s *hostState) addError(err error) (component.Value, error) {
 	}
 	rep := s.nextError
 	s.nextError++
+	if s.errors == nil {
+		s.errors = make(map[uint32]streamErrorValue)
+	}
 	s.errors[rep] = streamErrorValue{err: err}
 	t := s.resources
 	s.mu.Unlock()
@@ -441,6 +480,29 @@ func (s *hostState) streamFailure(err error) ([]component.Value, error) {
 		return nil, quotaErr
 	}
 	return []component.Value{component.ResultValue{IsErr: true, Payload: v}}, nil
+}
+
+func (s *hostState) fileOutput(fs *filesystemState, rep uint32) OutputStream {
+	s.mu.Lock()
+	cached := s.outputs[rep]
+	s.mu.Unlock()
+	if cached != nil {
+		return cached
+	}
+	out := fs.output(rep)
+	if out == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if prior := s.outputs[rep]; prior != nil {
+		return prior
+	}
+	if s.outputs == nil {
+		s.outputs = make(map[uint32]OutputStream)
+	}
+	s.outputs[rep] = out
+	return out
 }
 
 func (s *hostState) outputClosed(rep uint32) bool {
@@ -478,6 +540,9 @@ func (s *hostState) probeWritePermit(rep uint32, w OutputStream) (uint64, error)
 	}
 	if limit := s.limits.ioLimit(); permit > limit {
 		permit = limit
+	}
+	if s.permits == nil {
+		s.permits = make(map[uint32]uint64)
 	}
 	s.permits[rep] = permit
 	return permit, nil
@@ -527,6 +592,9 @@ func (s *hostState) addPollable(v pollableValue) (uint32, error) {
 	}
 	rep := s.nextPollable
 	s.nextPollable++
+	if s.pollables == nil {
+		s.pollables = make(map[uint32]pollableValue)
+	}
 	s.pollables[rep] = v
 	return rep, nil
 }

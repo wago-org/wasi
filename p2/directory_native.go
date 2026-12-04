@@ -1,4 +1,4 @@
-//go:build linux || (darwin && !go1.27)
+//go:build linux || (darwin && !go1.27 && !tinygo)
 
 package p2
 

@@ -95,14 +95,12 @@ func clockOptions(s *hostState, fs *filesystemState) []component.Option {
 			return nil, fmt.Errorf("wasi:io/poll.poll: input quota exceeded")
 		}
 		ps := make([]pollableValue, len(list))
+		// The canonical lower validates each borrowed handle and passes its rep,
+		// just as it does for an individual pollable argument.
 		for i, x := range list {
-			h, ok := x.(uint32)
+			rep, ok := x.(uint32)
 			if !ok {
-				return nil, fmt.Errorf("wasi:io/poll.poll: handle %d is %T", i, x)
-			}
-			rep, err := s.resources.Rep(pollableResource, h)
-			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("wasi:io/poll.poll: pollable %d is %T", i, x)
 			}
 			p, exists := lookup(rep)
 			if !exists {
@@ -124,6 +122,8 @@ func clockOptions(s *hostState, fs *filesystemState) []component.Option {
 		var p pollableValue
 		if rep == stdinRep {
 			p = pollableValue{ready: func() bool { return inputReady(s) }, wait: s.waitStdin}
+		} else if input := fs.networkInput(rep); input != nil {
+			p = pollableValue{ready: input.ready, wait: input.WaitReadable}
 		} else if fs.input(rep) != nil {
 			p = pollableValue{ready: func() bool { return true }, wait: func(context.Context) error { return nil }}
 		} else {
@@ -147,22 +147,7 @@ func clockOptions(s *hostState, fs *filesystemState) []component.Option {
 		case stderrRep:
 			out = s.stderr
 		default:
-			s.mu.Lock()
-			out = s.outputs[rep]
-			s.mu.Unlock()
-			if out == nil {
-				if w := fs.output(rep); w != nil {
-					candidate := newOutput(w)
-					s.mu.Lock()
-					if prior := s.outputs[rep]; prior != nil {
-						out = prior
-					} else {
-						s.outputs[rep] = candidate
-						out = candidate
-					}
-					s.mu.Unlock()
-				}
-			}
+			out = s.fileOutput(fs, rep)
 		}
 		if out == nil {
 			return nil, fmt.Errorf("output-stream.subscribe: unknown rep %d", rep)
@@ -229,6 +214,12 @@ func blockPollable(ctx context.Context, p pollableValue) error {
 }
 
 func waitPollables(ctx context.Context, ps []pollableValue) ([]component.Value, error) {
+	if len(ps) == 1 {
+		if err := blockPollable(ctx, ps[0]); err != nil {
+			return nil, err
+		}
+		return []component.Value{uint32(0)}, nil
+	}
 	if ready := readyIndexes(ps); len(ready) != 0 {
 		return ready, nil
 	}
@@ -375,9 +366,12 @@ func inputReady(s *hostState) bool {
 	return s.stdinBuffered || s.stdinReadError != nil
 }
 func readyIndexes(ps []pollableValue) []component.Value {
-	out := make([]component.Value, 0, len(ps))
+	var out []component.Value
 	for i, p := range ps {
 		if p.ready() {
+			if out == nil {
+				out = make([]component.Value, 0, len(ps))
+			}
 			out = append(out, uint32(i))
 		}
 	}
@@ -407,7 +401,48 @@ func timerDesc(t *component.TypeTable) component.FuncDesc {
 	return t.Func([]component.TypeRef{component.Prim("u64")}, t.Own(pollableResource))
 }
 func datetimeResult(t *component.TypeTable) component.FuncDesc {
-	return t.Func(nil, t.Record("seconds", component.Prim("u64"), "nanoseconds", component.Prim("u32")))
+	return t.Func(nil, datetimeType(t))
+}
+
+func datetimeType(t *component.TypeTable) component.TypeRef {
+	return t.Record("seconds", component.Prim("u64"), "nanoseconds", component.Prim("u32"))
+}
+
+func timezoneOptions(location *time.Location) []component.Option {
+	const iface = "wasi:clocks/timezone@0.2.12"
+	const day = 24 * 60 * 60
+	// Leave room for time.Time's internal epoch and the local offset.
+	maxSeconds := uint64(math.MaxInt64 + (time.Time{}).Unix() - day)
+	lookup := func(args []component.Value) (int32, string, bool) {
+		when := args[0].([]component.Value)
+		seconds, nanos := when[0].(uint64), when[1].(uint32)
+		if location == nil || seconds > maxSeconds || nanos >= uint32(time.Second) {
+			return 0, "UTC", false
+		}
+		local := time.Unix(int64(seconds), int64(nanos)).In(location)
+		name, offset := local.Zone()
+		if offset <= -day || offset >= day {
+			return 0, "UTC", false
+		}
+		return int32(offset), name, local.IsDST()
+	}
+	display := func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		offset, name, inDST := lookup(args)
+		return []component.Value{[]component.Value{offset, name, inDST}}, nil
+	}
+	offset := func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		seconds, _, _ := lookup(args)
+		return []component.Value{seconds}, nil
+	}
+	return []component.Option{
+		custom(iface, "display", display, func(t *component.TypeTable) component.FuncDesc {
+			result := t.Record("utc-offset", component.Prim("s32"), "name", component.Prim("string"), "in-daylight-saving-time", component.Prim("bool"))
+			return t.Func([]component.TypeRef{datetimeType(t)}, result)
+		}),
+		custom(iface, "utc-offset", offset, func(t *component.TypeTable) component.FuncDesc {
+			return t.Func([]component.TypeRef{datetimeType(t)}, component.Prim("s32"))
+		}),
+	}
 }
 func pollDesc(t *component.TypeTable) component.FuncDesc {
 	return t.Func([]component.TypeRef{t.List(t.Borrow(pollableResource))}, t.List(component.Prim("u32")))

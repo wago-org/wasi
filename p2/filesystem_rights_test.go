@@ -21,22 +21,22 @@ func TestConfiguredMountPreservesExactDescriptorFlags(t *testing.T) {
 	}
 
 	base := &descriptorNode{flags: fs.mounts[0].flags, isDir: true}
-	if err := validateChildFlags(base, 1, 0); err != nil {
+	if err := validateChildFlags(base.flags, 1, 0); err != nil {
 		t.Fatalf("read child rejected: %v", err)
 	}
-	if err := validateChildFlags(base, 0, 0); err != nil {
+	if err := validateChildFlags(base.flags, 0, 0); err != nil {
 		t.Fatalf("zero-flag child rejected: %v", err)
 	}
 	for name, requested := range map[string]uint32{"write": 2, "mutate-directory": 1 << 5} {
-		if err := validateChildFlags(base, requested, 0); err == nil {
+		if err := validateChildFlags(base.flags, requested, 0); err == nil {
 			t.Fatalf("%s child escalated from read-only base", name)
 		}
 	}
-	if err := validateChildFlags(base, 1, 1); err == nil {
+	if err := validateChildFlags(base.flags, 1, 1); err == nil {
 		t.Fatal("create through read-only base succeeded")
 	}
 	writeWithoutMutation := &descriptorNode{flags: 1 | 2, isDir: true}
-	if err := validateChildFlags(writeWithoutMutation, 2, 0); err == nil {
+	if err := validateChildFlags(writeWithoutMutation.flags, 2, 0); err == nil {
 		t.Fatal("writable child recovered mutate-directory authority")
 	}
 }

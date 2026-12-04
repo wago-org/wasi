@@ -79,9 +79,10 @@ const (
 	rightPathUnlinkFile
 	rightPollFDReadWrite
 	rightSockShutdown
+	rightSockAccept
 )
 
-const allRights = (uint64(1) << 29) - 1
+const allRights = (uint64(1) << 30) - 1
 
 const directoryRights = rightPathCreateDirectory | rightPathCreateFile |
 	rightPathLinkSource | rightPathLinkTarget | rightPathOpen | rightFDReadDir |

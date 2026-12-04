@@ -12,15 +12,14 @@ func TestAppendTargetIsSharedByFileAliases(t *testing.T) {
 	if err := os.WriteFile(name, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	alias := filepath.Join(root, "alias")
-	if err := os.Link(name, alias); err != nil {
-		t.Fatal(err)
-	}
 	base, err := openPreopenDirectory(root, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer base.Close()
+	if err := linkUnder(base, "original", 0, base, "alias"); err != nil {
+		t.Fatal(err)
+	}
 	var want *appendTarget
 	for _, name := range []string{"original", "original", "alias"} {
 		f, err := openUnder(base, name, hostFS.O_RDWR, 0)

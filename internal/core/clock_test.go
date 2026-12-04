@@ -9,7 +9,7 @@ import (
 
 func TestRealtimeAfterUnixNanoRange(t *testing.T) {
 	instant := time.Date(2300, time.January, 1, 0, 0, 0, 123, time.UTC)
-	clock := newSystemClock(func() time.Time { return instant })
+	clock := NewSystemClock(func() time.Time { return instant })
 	got, resolution, err := clock.Realtime()
 	if err != nil {
 		t.Fatal(err)
@@ -21,7 +21,7 @@ func TestRealtimeAfterUnixNanoRange(t *testing.T) {
 }
 
 func TestRealtimeBeyondWASITimestampRange(t *testing.T) {
-	clock := newSystemClock(func() time.Time {
+	clock := NewSystemClock(func() time.Time {
 		return time.Date(3000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	})
 	if _, _, err := clock.Realtime(); !errors.Is(err, errClockOverflow) {

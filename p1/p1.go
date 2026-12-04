@@ -24,12 +24,15 @@ const (
 	CapProcessExit     = core.CapProcessExit
 	CapPoll            = core.CapPoll
 	CapSchedulerYield  = core.CapSchedulerYield
+	CapSocket          = core.CapSocket
 	CapUnsupported     = core.CapUnsupported
 )
 
 type Config = core.Config
 type Preopen = core.Preopen
 type ClockSource = core.ClockSource
+type SocketOpener = core.SocketOpener
+type SocketHandleOpener = core.SocketHandleOpener
 
 func Definition() wago.PluginDefinition {
 	return core.Definition(
@@ -44,3 +47,9 @@ func Definition() wago.PluginDefinition {
 func Provider() wago.PluginProvider { return core.Provider(Definition(), Module) }
 
 func Imports(cfg Config) *wago.Imports { return core.Imports(Module, cfg) }
+
+// NewImports establishes the configured preopens for one instance and
+// returns a cleanup function. Call cleanup when the instance closes.
+func NewImports(cfg Config) (*wago.Imports, func(), error) {
+	return core.NewImports(Module, cfg)
+}

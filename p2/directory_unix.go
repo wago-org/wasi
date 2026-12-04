@@ -6,7 +6,7 @@ import sysunix "golang.org/x/sys/unix"
 
 func statDirectoryEntry(fd int, name string, stat *sysunix.Stat_t) error {
 	for {
-		err := sysunix.Fstatat(fd, name, stat, sysunix.AT_SYMLINK_NOFOLLOW)
+		err := platformFstatat(fd, name, stat, sysunix.AT_SYMLINK_NOFOLLOW)
 		if err != sysunix.EINTR {
 			return err
 		}

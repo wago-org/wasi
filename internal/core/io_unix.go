@@ -3,16 +3,16 @@
 package core
 
 import (
-	"golang.org/x/sys/unix"
 	"os"
+	"syscall"
 )
 
 // Go's os.File methods wait through the runtime poller on EAGAIN. WASI's
 // NONBLOCK descriptors must return EAGAIN directly instead.
 func readNonblocking(file *os.File, b []byte) (int, error) {
 	for {
-		n, err := unix.Read(int(file.Fd()), b)
-		if err == unix.EINTR {
+		n, err := syscall.Read(int(file.Fd()), b)
+		if err == syscall.EINTR {
 			continue
 		}
 		if n < 0 {
@@ -24,8 +24,8 @@ func readNonblocking(file *os.File, b []byte) (int, error) {
 
 func writeNonblocking(file *os.File, b []byte) (int, error) {
 	for {
-		n, err := unix.Write(int(file.Fd()), b)
-		if err == unix.EINTR {
+		n, err := syscall.Write(int(file.Fd()), b)
+		if err == syscall.EINTR {
 			continue
 		}
 		if n < 0 {

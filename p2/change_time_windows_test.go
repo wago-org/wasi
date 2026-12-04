@@ -7,10 +7,28 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+func TestWindowsStatPreservesExplicitAccessTime(t *testing.T) {
+	file := timestampDescriptorForTest(t, false)
+	access, modification := time.Unix(42, 0), time.Unix(69, 0)
+	if !supportsNativeTimestamp(t, file, access, modification) {
+		return
+	}
+	info, err := statFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, gotAccess, _, _, _, _ := hostStat(info)
+	actualAccess, actualModification := nativeTimestampRead(t, file)
+	if !gotAccess.Equal(access) || !actualAccess.Equal(access) || !actualModification.Equal(modification) {
+		t.Fatalf("stat access = %v, file access/modification = %v/%v, want %v/%v", gotAccess, actualAccess, actualModification, access, modification)
+	}
+}
 
 func TestWindowsRawFileInfoDoesNotClaimCreationAsChange(t *testing.T) {
 	f, err := os.Create(filepath.Join(t.TempDir(), "file"))

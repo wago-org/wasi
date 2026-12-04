@@ -22,7 +22,7 @@ func TestDirectoryEntryTypes(t *testing.T) {
 	if err := os.Symlink("directory", filepath.Join(root, "link")); err != nil {
 		t.Fatal(err)
 	}
-	if err := sysunix.Mkfifo(filepath.Join(root, "pipe"), 0o600); err != nil {
+	if err := createTestFIFO(filepath.Join(root, "pipe"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	base, err := openPreopenDirectory(root, false)
@@ -94,7 +94,7 @@ func TestDirectoryEntryWithReadOnlyDirectory(t *testing.T) {
 		t.Skipf("filesystem lacks read-only known-file enumeration: %v, %v", entries, err)
 	}
 	var stat sysunix.Stat_t
-	if err := sysunix.Fstatat(int(file.Fd()), "entry", &stat, sysunix.AT_SYMLINK_NOFOLLOW); err != sysunix.EACCES {
+	if err := platformFstatat(int(file.Fd()), "entry", &stat, sysunix.AT_SYMLINK_NOFOLLOW); err != sysunix.EACCES {
 		t.Fatalf("search permission control = %v, want EACCES", err)
 	}
 	result := stream.readEntry(255)[0].(component.ResultValue)

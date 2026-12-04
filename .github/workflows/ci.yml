@@ -57,28 +57,79 @@ jobs:
       - run: go build ./...
       - run: go test ./...
 
-  wasi-p1-conformance:
-    name: P1 official testsuite
-    runs-on: ubuntu-latest
+  wasi-conformance:
+    name: WASI conformance / ${{ matrix.compiler }} / ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: Go
+            runner: ubuntu-latest
+            go: "1.22.x"
+          - compiler: Go
+            runner: windows-latest
+            go: stable
+          - compiler: Go
+            runner: windows-11-arm
+            go: stable
+          - compiler: TinyGo
+            runner: ubuntu-24.04-arm
+            go: "1.26.8"
+    runs-on: ${{ matrix.runner }}
+    env:
+      WAGO_WASITEST_DIR: ${{ github.workspace }}/upstream-wasi-testsuite
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22.x"
+          go-version: ${{ matrix.go }}
           cache-dependency-path: go.sum
+      - uses: acifani/setup-tinygo@db56321a62b9a67922bb9ac8f9d085e218807bb3 # v2
+        if: matrix.compiler == 'TinyGo'
+        with:
+          tinygo-version: "0.45.0"
+          install-binaryen: false
       - name: Checkout pinned WebAssembly/wasi-testsuite
         uses: actions/checkout@v4
         with:
           repository: WebAssembly/wasi-testsuite
-          # Immutable prebuilt branch merge containing upstream main
-          # 5f3c702bee1cde4362b018d1b3b1d99592af99e6.
-          ref: 609c446139956ff30239f87cb18af1dc6128bed2
+          # Immutable prebuilt merge from prod/testsuite-base.
+          ref: de056c60895ff589996da758c91200cda41feebe
           path: upstream-wasi-testsuite
           submodules: recursive
-      - name: Run Preview 1 conformance
+      - name: Install TinyGo HTTPS dependency
+        if: matrix.compiler == 'TinyGo'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev
+      - name: Run WASI conformance and loopback HTTPS
+        if: runner.os == 'Linux'
+        shell: bash
         env:
-          WAGO_WASITEST_DIR: ${{ github.workspace }}/upstream-wasi-testsuite
-        run: go test ./p1 -run '^TestWASISuite$' -count=1 -v
+          WASI_COMPILER: ${{ matrix.compiler }}
+        run: |
+          fixture="$(mktemp -d "${RUNNER_TEMP}/wasi-https.XXXXXX")"
+          go build -o "$fixture/server" testdata/https_fixture.go
+          "$fixture/server" "$fixture/ca.pem" > "$fixture/server.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for ((attempt=0; attempt<60; attempt++)); do
+            if [[ -s "$fixture/server.log" ]] || ! kill -0 "$server" 2>/dev/null; then break; fi
+            sleep 0.25
+          done
+          if ! read -r endpoint < "$fixture/server.log" || [[ "$endpoint" != 127.0.0.1:* || ! -s "$fixture/ca.pem" ]]; then
+            cat "$fixture/server.log"
+            exit 1
+          fi
+          export WAGO_WASI_HTTPS_FIXTURE_ADDR="$endpoint" WAGO_WASI_HTTPS_FIXTURE_CA="$fixture/ca.pem"
+          if [[ "$WASI_COMPILER" == TinyGo ]]; then
+            tinygo test -libc=glibc -tags=wasi_libcurl -p=1 -scheduler=threads -gc=conservative -count=1 -v . ./p1 ./p2 ./p3 ./examples/read-only-preopen
+          else
+            go test . ./p1 ./p2 ./p3 ./examples/read-only-preopen -count=1 -v
+          fi
+      - name: Run WASI conformance on native Windows
+        if: runner.os == 'Windows'
+        run: go test -count=1 -v . ./p1 ./p2 ./p3 ./internal/socketnet ./examples/read-only-preopen
 
   pinned-wit-surface:
     name: P2 pinned WIT surface

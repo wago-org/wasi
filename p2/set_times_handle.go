@@ -15,13 +15,27 @@ func platformSetTimesUnderPathFlags(dir *os.File, name string, follow bool, acce
 		return err
 	}
 	defer f.Close()
-	info, err := f.Stat()
+	return setDescriptorTimes(f, access, modification, now)
+}
+
+func setDescriptorTimes(f *os.File, access, modification component.Value, now func() time.Time) error {
+	if f.Fd() == ^uintptr(0) {
+		return os.ErrClosed
+	}
+	atime, changeAccess, err := requestedTimestamp(access, now)
 	if err != nil {
 		return err
 	}
-	at, mt, changed, err := requestedTimes(access, modification, info, now)
-	if err == nil && changed {
-		err = setMetadataTimes(f, at, mt)
+	mtime, changeModification, err := requestedTimestamp(modification, now)
+	if err != nil {
+		return err
 	}
-	return err
+	var at, mt *time.Time
+	if changeAccess {
+		at = &atime
+	}
+	if changeModification {
+		mt = &mtime
+	}
+	return setFileTimeFields(f, at, mt)
 }

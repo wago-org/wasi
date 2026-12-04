@@ -11,16 +11,22 @@ import (
 )
 
 func TestDirectoryReadEntryReturnsHostError(t *testing.T) {
-	file, err := os.Open(t.TempDir())
+	file, err := os.CreateTemp(t.TempDir(), "regular-file")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = file.Close(); err != nil {
+	defer file.Close()
+	probeFile, err := os.Open(file.Name())
+	if err != nil {
 		t.Fatal(err)
 	}
-	entries, readErr := file.ReadDir(1)
-	if len(entries) != 0 || readErr == nil || errors.Is(readErr, io.EOF) {
-		t.Fatalf("closed host directory ReadDir=%v, %v; need zero entries with a non-EOF error", entries, readErr)
+	probe := directoryStream{file: probeFile}
+	_, _, readErr := probe.nextEntry(255)
+	if err := closeDirectoryStream(&probe); err != nil {
+		t.Fatal(err)
+	}
+	if readErr == nil || errors.Is(readErr, io.EOF) {
+		t.Fatalf("regular file directory read = %v; want a non-EOF host error", readErr)
 	}
 	stream := directoryStream{file: file}
 	values := stream.readEntry(255)
@@ -75,13 +81,9 @@ func TestDirectoryReadEntryAfterClose(t *testing.T) {
 	if err := closeDirectoryStream(stream); err != nil {
 		t.Fatal(err)
 	}
-	_, readErr := file.ReadDir(1)
-	if readErr == nil || errors.Is(readErr, io.EOF) {
-		t.Fatalf("closed host directory read = %v, want a non-EOF error", readErr)
-	}
 	result := stream.readEntry(255)[0].(component.ResultValue)
-	if !result.IsErr || result.Payload != fsError(readErr) {
-		t.Fatalf("entry after close = %#v, want host error %d", result, fsError(readErr))
+	if !result.IsErr || result.Payload != uint32(fsErrBadDescriptor) {
+		t.Fatalf("entry after close = %#v, want bad-descriptor", result)
 	}
 }
 

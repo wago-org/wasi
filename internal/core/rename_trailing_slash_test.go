@@ -201,6 +201,11 @@ func TestPathRenameTrailingSlashRejectsLeafLinks(t *testing.T) {
 			if err := os.Symlink("directory", filepath.Join(root, "link")); err != nil {
 				t.Skipf("host cannot create ordinary directory symlink: %v", err)
 			}
+			t.Cleanup(func() {
+				if err := os.Remove(filepath.Join(root, "link")); err != nil && !os.IsNotExist(err) {
+					t.Error(err)
+				}
+			})
 			// Some Windows emulators report successful symlink creation without
 			// creating a native link. Require a usable fixture before the rename.
 			if info, err := os.Lstat(filepath.Join(root, "link")); err != nil || info.Mode()&os.ModeSymlink == 0 {

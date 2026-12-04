@@ -23,7 +23,8 @@ type systemClock struct {
 	realtime func() time.Time
 }
 
-func newSystemClock(realtime func() time.Time) ClockSource {
+// NewSystemClock uses the supplied realtime clock and a host monotonic clock.
+func NewSystemClock(realtime func() time.Time) ClockSource {
 	if realtime == nil {
 		realtime = time.Now
 	}

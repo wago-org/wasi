@@ -1,18 +1,17 @@
-//go:build linux && !tinygo
-
-// This WASI-suite harness uses t.Skip/t.Fatal and os/filepath, none of which
-// behave under TinyGo, so it is excluded there (like the spec-suite harness).
+//go:build darwin || linux || windows
 
 package p1_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -29,7 +28,7 @@ type wasiManifest struct {
 	Root     string            `json:"root"`
 	Ops      json.RawMessage   `json:"operations"` // presence ⇒ socket/interactive (wasip3)
 	ExitCode int               `json:"exit_code"`
-	Stdout   string            `json:"stdout"`
+	Stdout   *string           `json:"stdout"`
 }
 
 // TestWASISuite runs the WebAssembly/wasi-testsuite preview1 tests (the submodule
@@ -39,7 +38,13 @@ type wasiManifest struct {
 func TestWASISuite(t *testing.T) {
 	dir := os.Getenv("WAGO_WASITEST_DIR")
 	if dir == "" {
-		t.Skip("set WAGO_WASITEST_DIR to a checked-out WebAssembly/wasi-testsuite to run")
+		const reason = "set WAGO_WASITEST_DIR to a checked-out WebAssembly/wasi-testsuite to run"
+		if runtime.Compiler == "tinygo" {
+			t.Log(reason)
+		} else {
+			t.Skip(reason)
+		}
+		return
 	}
 	var wasms []string
 	for _, lang := range []string{"assemblyscript", "c", "rust"} {
@@ -48,16 +53,29 @@ func TestWASISuite(t *testing.T) {
 	}
 	if len(wasms) == 0 {
 		t.Fatalf("no wasm32-wasip1 tests under %s (submodule checked out?)", dir)
+		return
 	}
 	sort.Strings(wasms)
 
 	var pass, fail, skip int
 	for _, wasmPath := range wasms {
 		name := strings.TrimSuffix(filepath.Base(wasmPath), ".wasm")
-		man := loadWASIManifest(strings.TrimSuffix(wasmPath, ".wasm") + ".json")
+		man, err := loadWASIManifest(strings.TrimSuffix(wasmPath, ".wasm") + ".json")
+		if err != nil {
+			t.Fatal(err)
+			return
+		}
 		if man.Ops != nil {
 			skip++
 			continue
+		}
+		if runtime.GOOS == "windows" && name == "path_rename" {
+			// Use the upstream assertion for Windows' native directory rename
+			// semantics, including verifying both directories survive rejection.
+			if man.Env == nil {
+				man.Env = make(map[string]string)
+			}
+			man.Env["NO_RENAME_DIR_TO_EMPTY_DIR"] = "1"
 		}
 		if reason := runOneWASITest(wasmPath, man); reason != "" {
 			fail++
@@ -73,12 +91,31 @@ func TestWASISuite(t *testing.T) {
 	}
 }
 
-func loadWASIManifest(path string) wasiManifest {
+func loadWASIManifest(path string) (wasiManifest, error) {
 	var m wasiManifest
-	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &m)
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return m, nil
 	}
-	return m
+	if err != nil {
+		return m, err
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return m, fmt.Errorf("decode WASI manifest %s: %w", path, err)
+	}
+	return m, nil
+}
+
+func TestWASIManifestPreservesEmptyStdout(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "manifest.json")
+	if err := os.WriteFile(path, []byte(`{"stdout":""}`), 0600); err != nil {
+		t.Fatal(err)
+		return
+	}
+	manifest, err := loadWASIManifest(path)
+	if err != nil || manifest.Stdout == nil || *manifest.Stdout != "" {
+		t.Fatalf("manifest did not retain empty stdout: %#v, %v", manifest, err)
+	}
 }
 
 // runOneWASITest runs one module and returns "" on success or a failure reason.
@@ -86,10 +123,6 @@ func runOneWASITest(wasmPath string, man wasiManifest) string {
 	src, err := os.ReadFile(wasmPath)
 	if err != nil {
 		return err.Error()
-	}
-	c, err := wago.Compile(nil, src)
-	if err != nil {
-		return "compile: " + err.Error()
 	}
 	env := make([]string, 0, len(man.Env))
 	for k, v := range man.Env {
@@ -115,14 +148,8 @@ func runOneWASITest(wasmPath string, man wasiManifest) string {
 	var stdout, stderr bytes.Buffer
 	cfg.Stdout = &stdout
 	cfg.Stderr = &stderr
-	in, err := wago.Instantiate(c, wago.InstantiateOptions{Imports: p1.Imports(cfg)})
-	if err != nil {
-		return "instantiate: " + err.Error()
-	}
-	defer in.Close()
-
 	code := 0
-	if _, err := in.Invoke("_start"); err != nil {
+	if err := p1.Run(context.Background(), src, cfg); err != nil {
 		var ex *wago.ExitError
 		if !errors.As(err, &ex) {
 			return "trap: " + err.Error() + "; stderr: " + strings.TrimSpace(stderr.String())
@@ -132,8 +159,8 @@ func runOneWASITest(wasmPath string, man wasiManifest) string {
 	if code != man.ExitCode {
 		return fmt.Sprintf("exit code %d, want %d", code, man.ExitCode)
 	}
-	if man.Stdout != "" && stdout.String() != man.Stdout {
-		return fmt.Sprintf("stdout %q, want %q", stdout.String(), man.Stdout)
+	if man.Stdout != nil && stdout.String() != *man.Stdout {
+		return fmt.Sprintf("stdout %q, want %q", stdout.String(), *man.Stdout)
 	}
 	return ""
 }

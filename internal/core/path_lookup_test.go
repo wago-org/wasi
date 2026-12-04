@@ -132,7 +132,13 @@ func TestPathTimestampLookupChecksParentsBeforeMutation(t *testing.T) {
 		{"missing/../file", wasiENoent}, {"file/../file", wasiENotdir}, {"sub/..", wasiOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := os.Chtimes(filepath.Join(root, "file"), before.ModTime(), before.ModTime()); err != nil {
+			file, err := os.Open(filepath.Join(root, "file"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = setFileTimes(file, []time.Time{before.ModTime(), before.ModTime()})
+			_ = file.Close()
+			if err != nil {
 				t.Fatal(err)
 			}
 			mem := make([]byte, len(tc.name))
