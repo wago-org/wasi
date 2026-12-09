@@ -28,11 +28,11 @@ wago add wago-org/wasi
 
 ```go
 err := wasi.Run(ctx, wasm,
-    wasi.Args("my-app", "--verbose"),
-    wasi.Env("MODE", "production"),
-    wasi.Stdout(os.Stdout),
-    wasi.Stderr(os.Stderr),
-    wasi.ReadOnlyDir("./data", "/data"),
+    wasi.WithArgs("my-app", "--verbose"),
+    wasi.WithEnv("MODE", "production"),
+    wasi.WithStdout(os.Stdout),
+    wasi.WithStderr(os.Stderr),
+    wasi.WithReadOnlyDir("./data", "/data"),
 )
 ```
 
@@ -49,7 +49,7 @@ guest instance and reuses the compiled code:
 
 ```go
 cmd, err := wasi.NewCommand(ctx, wasm,
-    wasi.ReadOnlyDir("./data", "/data"),
+    wasi.WithReadOnlyDir("./data", "/data"),
 )
 if err != nil {
     return err
@@ -57,8 +57,8 @@ if err != nil {
 defer cmd.Close()
 
 err = cmd.Run(ctx,
-    wasi.Args("my-app", "first"),
-    wasi.Stdout(&buf),
+    wasi.WithArgs("my-app", "first"),
+    wasi.WithStdout(&buf),
 )
 ```
 
@@ -89,7 +89,7 @@ if err != nil {
 }
 defer transport.CloseIdleConnections()
 
-handler, err := wasi.NewHTTPHandler(ctx, wasm, wasi.HTTPClient(transport))
+handler, err := wasi.NewHTTPHandler(ctx, wasm, wasi.WithHTTPClient(transport))
 ```
 
 ## Run a custom WASI component
@@ -100,7 +100,7 @@ WASI interfaces are linked automatically; add your own Go functions with
 
 ```go
 comp, err := wasi.NewComponent(ctx, wasm,
-    wasi.HostFunc("app", "report-resolution", func(resolution uint64) {
+    wasi.WithHostFunc("app", "report-resolution", func(resolution uint64) {
         fmt.Printf("monotonic clock resolution: %d ns\n", resolution)
     }),
 )
@@ -118,7 +118,7 @@ For multiple calls on the same instance or per-call options, use `comp.WithInsta
 err = comp.WithInstance(ctx, func(in *component.Instance) error {
     _, err := in.Call(ctx, "step")
     return err
-}, wasi.Stdout(&buf))
+}, wasi.WithStdout(&buf))
 ```
 
 ## Options reference

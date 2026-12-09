@@ -113,10 +113,10 @@ func TestRunUsesConfiguredPreopen(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	host := t.TempDir()
-	if err := wasi.Run(ctx, preopenCommand, wasi.ReadOnlyDir(host, "/data")); err != nil {
+	if err := wasi.Run(ctx, preopenCommand, wasi.WithReadOnlyDir(host, "/data")); err != nil {
 		t.Fatal(err)
 	}
-	if err := wasi.Run(ctx, preopenCommand, wasi.ReadOnlyDir(filepath.Join(host, "missing"), "/data")); err == nil {
+	if err := wasi.Run(ctx, preopenCommand, wasi.WithReadOnlyDir(filepath.Join(host, "missing"), "/data")); err == nil {
 		t.Fatal("missing host directory accepted")
 	}
 }
@@ -132,7 +132,7 @@ func TestRunCopiesFileThroughStreams(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(host, "input.txt"), input, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := wasi.Run(ctx, filesystemCommand, wasi.ReadWriteDir(host, "/data")); err != nil {
+	if err := wasi.Run(ctx, filesystemCommand, wasi.WithReadWriteDir(host, "/data")); err != nil {
 		t.Fatal(err)
 	}
 	output, err := os.ReadFile(filepath.Join(host, "output.txt"))
@@ -155,7 +155,7 @@ func TestRunReadsDirectoryEntries(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(host, "file"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	err := wasi.Run(ctx, directoryCommand, wasi.ReadOnlyDir(host, "/data"))
+	err := wasi.Run(ctx, directoryCommand, wasi.WithReadOnlyDir(host, "/data"))
 	if err != nil {
 		t.Fatal(err)
 	}

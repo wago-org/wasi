@@ -25,12 +25,12 @@ func TestOptionValidationRejectsInvalidInputs(t *testing.T) {
 		opt  wasi.Option
 		want string
 	}{
-		{"empty env key", wasi.Env("", "v"), "invalid environment variable key"},
-		{"env key with equals", wasi.Env("A=B", "v"), "invalid environment variable key"},
-		{"env key with NUL", wasi.Env("A\x00B", "v"), "invalid environment variable key"},
-		{"env value with NUL", wasi.Env("A", "val\x00ue"), "NUL byte"},
-		{"arg with NUL", wasi.Args("cmd", "bad\x00arg"), "NUL byte"},
-		{"empty host dir", wasi.ReadOnlyDir("", "/data"), "empty host directory"},
+		{"empty env key", wasi.WithEnv("", "v"), "invalid environment variable key"},
+		{"env key with equals", wasi.WithEnv("A=B", "v"), "invalid environment variable key"},
+		{"env key with NUL", wasi.WithEnv("A\x00B", "v"), "invalid environment variable key"},
+		{"env value with NUL", wasi.WithEnv("A", "val\x00ue"), "NUL byte"},
+		{"arg with NUL", wasi.WithArgs("cmd", "bad\x00arg"), "NUL byte"},
+		{"empty host dir", wasi.WithReadOnlyDir("", "/data"), "empty host directory"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := wasi.Run(ctx, wasm, tc.opt)
@@ -49,8 +49,8 @@ func TestCommandDefaultOptionsAndEnvMap(t *testing.T) {
 	}
 
 	cmd, err := wasi.NewCommand(ctx, wasm,
-		wasi.Args("command", "first"),
-		wasi.EnvMap(map[string]string{"WAGO_FLAVOR": "local"}),
+		wasi.WithArgs("command", "first"),
+		wasi.WithEnvMap(map[string]string{"WAGO_FLAVOR": "local"}),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -59,9 +59,9 @@ func TestCommandDefaultOptionsAndEnvMap(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	err = cmd.Run(ctx,
-		wasi.Stdin(strings.NewReader("input\n")),
-		wasi.Stdout(&stdout),
-		wasi.Stderr(&stderr),
+		wasi.WithStdin(strings.NewReader("input\n")),
+		wasi.WithStdout(&stdout),
+		wasi.WithStderr(&stderr),
 	)
 	if err != nil {
 		t.Fatal(err)

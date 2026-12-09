@@ -28,16 +28,16 @@ func TestAssemblyScriptPreview2Commands(t *testing.T) {
 		{
 			name: "arguments",
 			wasm: assemblyScriptArgs,
-			opts: []wasi.Option{wasi.Args("command", "first", `the "second" arg`, "3")},
+			opts: []wasi.Option{wasi.WithArgs("command", "first", `the "second" arg`, "3")},
 		},
 		{
 			name: "environment",
 			wasm: assemblyScriptEnv,
 			opts: []wasi.Option{
-				wasi.Args("command"),
-				wasi.Env("a", "text"),
-				wasi.Env("b", `escap " ing`),
-				wasi.Env("c", "new\nline"),
+				wasi.WithArgs("command"),
+				wasi.WithEnv("a", "text"),
+				wasi.WithEnv("b", `escap " ing`),
+				wasi.WithEnv("c", "new\nline"),
 			},
 		},
 	} {

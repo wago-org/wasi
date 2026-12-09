@@ -15,7 +15,7 @@ var reportClock []byte
 func ExampleNewComponent() {
 	ctx := context.Background()
 	guest, err := wasi.NewComponent(ctx, reportClock,
-		wasi.HostFunc("app", "report-resolution", func(resolution uint64) {
+		wasi.WithHostFunc("app", "report-resolution", func(resolution uint64) {
 			fmt.Printf("monotonic clock resolution: %d ns\n", resolution)
 		}),
 	)

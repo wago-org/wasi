@@ -63,7 +63,7 @@ func NewCommand(ctx context.Context, wasm []byte, opts ...Option) (*Command, err
 	adaptive := export.runtimeOptions(nil)
 	compOpts := make([]Option, 0, len(defaults)+1)
 	if len(adaptive) > 0 {
-		compOpts = append(compOpts, RuntimeOptions(adaptive...))
+		compOpts = append(compOpts, WithWagoOptions(adaptive...))
 	}
 	compOpts = append(compOpts, defaults...)
 	comp, err := NewComponent(ctx, wasm, compOpts...)

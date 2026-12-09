@@ -27,7 +27,7 @@ func main() {
 
 func run(ctx context.Context, wasm []byte, directory string) error {
 	return wasi.Run(ctx, wasm,
-		wasi.Args("read-only-preopen"),
-		wasi.ReadOnlyDir(directory, "/data"),
+		wasi.WithArgs("read-only-preopen"),
+		wasi.WithReadOnlyDir(directory, "/data"),
 	)
 }

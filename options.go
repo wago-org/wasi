@@ -161,23 +161,23 @@ func (c *runConfig) preview3() p3.Config {
 
 // --- Stdio ---
 
-// Stdin connects guest standard input to r. A nil reader produces immediate EOF.
-func Stdin(r io.Reader) Option {
+// WithStdin connects guest standard input to r. A nil reader produces immediate EOF.
+func WithStdin(r io.Reader) Option {
 	return func(c *runConfig) { c.stdin = r }
 }
 
-// Stdout connects guest standard output to w. A nil writer discards output.
-func Stdout(w io.Writer) Option {
+// WithStdout connects guest standard output to w. A nil writer discards output.
+func WithStdout(w io.Writer) Option {
 	return func(c *runConfig) { c.stdout = w }
 }
 
-// Stderr connects guest standard error to w. A nil writer discards output.
-func Stderr(w io.Writer) Option {
+// WithStderr connects guest standard error to w. A nil writer discards output.
+func WithStderr(w io.Writer) Option {
 	return func(c *runConfig) { c.stderr = w }
 }
 
-// InheritStdio attaches the host process's os.Stdin, os.Stdout, and os.Stderr.
-func InheritStdio() Option {
+// WithInheritStdio attaches the host process's os.Stdin, os.Stdout, and os.Stderr.
+func WithInheritStdio() Option {
 	return func(c *runConfig) {
 		c.stdin = os.Stdin
 		c.stdout = os.Stdout
@@ -187,15 +187,15 @@ func InheritStdio() Option {
 
 // --- Arguments & Environment ---
 
-// Args sets the guest argument vector (including argv[0]).
-func Args(args ...string) Option {
+// WithArgs sets the guest argument vector (including argv[0]).
+func WithArgs(args ...string) Option {
 	copied := append([]string(nil), args...)
 	return func(c *runConfig) { c.args = copied }
 }
 
-// Env adds one explicit environment variable to the guest. The host process
+// WithEnv adds one explicit environment variable to the guest. The host process
 // environment is never inherited automatically.
-func Env(key, value string) Option {
+func WithEnv(key, value string) Option {
 	return func(c *runConfig) {
 		if key == "" || strings.ContainsRune(key, '=') || strings.IndexByte(key, 0) >= 0 {
 			c.setErr(fmt.Errorf("wasi: invalid environment variable key %q", key))
@@ -209,8 +209,8 @@ func Env(key, value string) Option {
 	}
 }
 
-// EnvMap adds all key/value pairs from env in deterministic key order.
-func EnvMap(env map[string]string) Option {
+// WithEnvMap adds all key/value pairs from env in deterministic key order.
+func WithEnvMap(env map[string]string) Option {
 	keys := make([]string, 0, len(env))
 	for k := range env {
 		keys = append(keys, k)
@@ -222,23 +222,23 @@ func EnvMap(env map[string]string) Option {
 	}
 	return func(c *runConfig) {
 		for _, e := range entries {
-			Env(e.k, e.v)(c)
+			WithEnv(e.k, e.v)(c)
 		}
 	}
 }
 
 // --- Filesystem ---
 
-// ReadOnlyDir mounts hostDir at guestPath with read-only permissions.
+// WithReadOnlyDir mounts hostDir at guestPath with read-only permissions.
 // Relative hostDir paths are resolved to absolute paths before mounting.
-func ReadOnlyDir(hostDir, guestPath string) Option {
+func WithReadOnlyDir(hostDir, guestPath string) Option {
 	return mountDir(hostDir, guestPath, true, false, false)
 }
 
-// ReadWriteDir mounts hostDir at guestPath with full read, write, and
+// WithReadWriteDir mounts hostDir at guestPath with full read, write, and
 // directory mutation permissions. Relative hostDir paths are resolved to
 // absolute paths before mounting.
-func ReadWriteDir(hostDir, guestPath string) Option {
+func WithReadWriteDir(hostDir, guestPath string) Option {
 	return mountDir(hostDir, guestPath, true, true, true)
 }
 
@@ -263,38 +263,38 @@ func mountDir(hostDir, guestPath string, read, write, mutate bool) Option {
 	}
 }
 
-// Mount adds an explicit rights-bearing directory preopen.
-func Mount(preopen Preopen) Option {
+// WithMount adds an explicit rights-bearing directory preopen.
+func WithMount(preopen Preopen) Option {
 	return func(c *runConfig) { c.mounts = append(c.mounts, preopen) }
 }
 
-// InitialCWD sets the optional initial working directory reported to Preview 2
-// and Preview 3 components.
-func InitialCWD(path string) Option {
+// WithInitialCWD sets the optional initial working directory reported to
+// Preview 2 and Preview 3 components.
+func WithInitialCWD(path string) Option {
 	return func(c *runConfig) { c.initialCWD = path }
 }
 
 // --- Clocks & Random ---
 
-// WallClock overrides the guest's realtime clock. Nil uses time.Now.
-func WallClock(now func() time.Time) Option {
+// WithWallClock overrides the guest's realtime clock. Nil uses time.Now.
+func WithWallClock(now func() time.Time) Option {
 	return func(c *runConfig) { c.wallClock = now }
 }
 
-// Timezone sets the optional location presented through wasi:clocks/timezone.
-func Timezone(loc *time.Location) Option {
+// WithTimezone sets the optional location presented through wasi:clocks/timezone.
+func WithTimezone(loc *time.Location) Option {
 	return func(c *runConfig) { c.timezone = loc }
 }
 
-// Random overrides the guest's randomness source. Nil uses crypto/rand.Reader.
-func Random(r io.Reader) Option {
+// WithRandom overrides the guest's randomness source. Nil uses crypto/rand.Reader.
+func WithRandom(r io.Reader) Option {
 	return func(c *runConfig) { c.random = r }
 }
 
 // --- Networking & HTTP ---
 
-// DNS enables guest name resolution via lookup. Nil denies all DNS lookups.
-func DNS(lookup func(context.Context, string) ([]netip.Addr, error)) Option {
+// WithDNS enables guest name resolution via lookup. Nil denies all DNS lookups.
+func WithDNS(lookup func(context.Context, string) ([]netip.Addr, error)) Option {
 	return func(c *runConfig) { c.lookupIP = lookup }
 }
 
@@ -304,9 +304,9 @@ func WithSocketPolicy(policy SocketPolicy) Option {
 	return func(c *runConfig) { c.socketPolicy = policy }
 }
 
-// AllowTCP returns a SocketPolicy option that permits TCP connections only to
-// the listed endpoints.
-func AllowTCP(endpoints ...netip.AddrPort) Option {
+// WithAllowTCP returns a SocketPolicy option that permits TCP connections only
+// to the listed endpoints.
+func WithAllowTCP(endpoints ...netip.AddrPort) Option {
 	allowed := append([]netip.AddrPort(nil), endpoints...)
 	return WithSocketPolicy(func(_ context.Context, op SocketOperation, addr netip.AddrPort) bool {
 		if op != TCPConnect {
@@ -321,60 +321,71 @@ func AllowTCP(endpoints ...netip.AddrPort) Option {
 	})
 }
 
-// HTTPClient enables outbound HTTP requests for Preview 2 and Preview 3
+// WithHTTPClient enables outbound HTTP requests for Preview 2 and Preview 3
 // components through transport. Nil denies outbound HTTP.
-func HTTPClient(transport http.RoundTripper) Option {
+func WithHTTPClient(transport http.RoundTripper) Option {
 	return func(c *runConfig) { c.httpTransport = transport }
 }
 
-// HTTPNext sets the upstream wasi:http/handler target for Preview 3 middleware.
-// Nil denies forwarding.
-func HTTPNext(next http.RoundTripper) Option {
+// WithHTTPNext sets the upstream wasi:http/handler target for Preview 3
+// middleware. Nil denies forwarding.
+func WithHTTPNext(next http.RoundTripper) Option {
 	return func(c *runConfig) { c.httpNext = next }
 }
 
-// Sockets supplies preopened Preview 1 socket descriptors.
-func Sockets(openers ...p1.SocketOpener) Option {
+// WithSockets supplies preopened Preview 1 socket descriptors.
+func WithSockets(openers ...p1.SocketOpener) Option {
 	copied := append([]p1.SocketOpener(nil), openers...)
 	return func(c *runConfig) { c.socketOpeners = append(c.socketOpeners, copied...) }
 }
 
-// SocketHandles supplies preopened Preview 1 native socket handles.
-func SocketHandles(openers ...p1.SocketHandleOpener) Option {
+// WithSocketHandles supplies preopened Preview 1 native socket handles.
+func WithSocketHandles(openers ...p1.SocketHandleOpener) Option {
 	copied := append([]p1.SocketHandleOpener(nil), openers...)
 	return func(c *runConfig) { c.socketHandles = append(c.socketHandles, copied...) }
 }
 
-// --- Host Imports, Limits & Runtime ---
+// --- Host Imports, Limits & Runtime Interop ---
 
-// HostFunc registers a Go function as a custom component host import.
-// See component.Func for supported Go function signatures.
-func HostFunc(iface, name string, fn any) Option {
-	return ComponentOptions(component.Func(iface, name, fn))
+// WithImports attaches a component.Imports bundle of custom host functions,
+// resources, values, or core modules, mirroring wago.WithImports and
+// component.WithImports.
+func WithImports(imports *component.Imports) Option {
+	if imports == nil {
+		return nil
+	}
+	return WithComponentOptions(component.WithImports(imports))
 }
 
-// ComponentOptions forwards additional Component Model options (custom imports,
-// resources, handle limits, etc.).
-func ComponentOptions(opts ...component.Option) Option {
+// WithHostFunc registers a single Go function as a custom component host import.
+// See component.WithHostFunc for supported Go function signatures.
+func WithHostFunc(iface, name string, fn any) Option {
+	return WithComponentOptions(component.WithHostFunc(iface, name, fn))
+}
+
+// WithComponentOptions forwards additional Component Model options (custom
+// imports, resources, handle limits, etc.).
+func WithComponentOptions(opts ...component.Option) Option {
 	copied := append([]component.Option(nil), opts...)
 	return func(c *runConfig) { c.componentOpts = append(c.componentOpts, copied...) }
 }
 
-// RuntimeOptions forwards low-level Wago runtime options (such as
-// wago.WithFunctionWorkers).
-func RuntimeOptions(opts ...wago.RuntimeOption) Option {
+// WithWagoOptions forwards low-level Wago runtime options (such as
+// wago.WithFunctionWorkers), matching component.WithWagoOptions.
+func WithWagoOptions(opts ...wago.RuntimeOption) Option {
 	copied := append([]wago.RuntimeOption(nil), opts...)
 	return func(c *runConfig) { c.runtimeOpts = append(c.runtimeOpts, copied...) }
 }
 
-// MaxInstances caps live core instances for components created by this call.
-func MaxInstances(n uint32) Option {
+// WithMaxInstances caps live core instances for components created by this call,
+// matching component.WithMaxInstances.
+func WithMaxInstances(n uint32) Option {
 	return func(c *runConfig) { c.maxInstances = n }
 }
 
-// MaxMemory caps aggregate declared maximum linear memory in bytes for
-// components created by this call.
-func MaxMemory(bytes uint64) Option {
+// WithMaxMemory caps aggregate declared maximum linear memory in bytes for
+// components created by this call, matching component.WithMaxMemory.
+func WithMaxMemory(bytes uint64) Option {
 	return func(c *runConfig) { c.maxMemoryBytes = bytes }
 }
 
@@ -388,8 +399,8 @@ func WithPreview1Limits(limits Preview1Limits) Option {
 	return func(c *runConfig) { c.p1Limits = limits }
 }
 
-// WithComponentService reuses an existing Component Model service (or
-// *component.Runtime) instead of creating a private runtime.
-func WithComponentService(svc component.Service) Option {
-	return func(c *runConfig) { c.service = svc }
+// WithRuntime reuses an existing *component.Runtime (or any component.Service)
+// instead of creating a private runtime.
+func WithRuntime(rt component.Service) Option {
+	return func(c *runConfig) { c.service = rt }
 }

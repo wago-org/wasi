@@ -41,7 +41,7 @@ func TestHTTPHandlerServesBothPreviewsAndCloses(t *testing.T) {
 		new  func([]byte) (*wasi.HTTPHandler, error)
 	}{
 		{"shared", func(wasm []byte) (*wasi.HTTPHandler, error) {
-			return wasi.NewHTTPHandler(ctx, wasm, wasi.WithComponentService(components))
+			return wasi.NewHTTPHandler(ctx, wasm, wasi.WithRuntime(components))
 		}},
 		{"owned", func(wasm []byte) (*wasi.HTTPHandler, error) {
 			return wasi.NewHTTPHandler(ctx, wasm)
@@ -96,7 +96,7 @@ func TestPreparedHTTPHandlerAppliesCoreMemoryLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			handler, err := wasi.NewHTTPHandler(ctx, tc.wasm, wasi.MaxMemory(1))
+			handler, err := wasi.NewHTTPHandler(ctx, tc.wasm, wasi.WithMaxMemory(1))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -125,7 +125,7 @@ func (b *trackedRequestBody) Close() error {
 func TestPreview2HTTPClosesRequestIfResponseHandleCannotBeAllocated(t *testing.T) {
 	ctx := context.Background()
 	handler, err := wasi.NewHTTPHandler(ctx, preview2HTTP,
-		wasi.ComponentOptions(component.MaxHandles(1)))
+		wasi.WithComponentOptions(component.WithMaxHandles(1)))
 	if err != nil {
 		t.Fatal(err)
 	}
