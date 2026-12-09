@@ -149,7 +149,9 @@ func runOneWASITest(wasmPath string, man wasiManifest) string {
 	cfg.Stdout = &stdout
 	cfg.Stderr = &stderr
 	code := 0
-	if err := p1.Run(context.Background(), src, cfg); err != nil {
+	rt := wago.NewRuntime()
+	defer rt.Close()
+	if err := p1.Run(context.Background(), rt, src, cfg); err != nil {
 		var ex *wago.ExitError
 		if !errors.As(err, &ex) {
 			return "trap: " + err.Error() + "; stderr: " + strings.TrimSpace(stderr.String())

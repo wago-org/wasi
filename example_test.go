@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	component "github.com/wago-org/component-model"
+	"github.com/wago-org/wago"
 	"github.com/wago-org/wasi"
 )
 
@@ -14,7 +15,13 @@ var reportClock []byte
 
 func ExampleNewComponent() {
 	ctx := context.Background()
-	guest, err := wasi.NewComponent(ctx, reportClock,
+	wagoRT := wago.NewRuntime()
+	defer wagoRT.Close()
+	rt, err := component.NewRuntime(ctx, wagoRT)
+	if err != nil {
+		panic(err)
+	}
+	guest, err := wasi.NewComponent(ctx, rt, reportClock,
 		wasi.WithHostFunc("app", "report-resolution", func(resolution uint64) {
 			fmt.Printf("monotonic clock resolution: %d ns\n", resolution)
 		}),

@@ -128,7 +128,7 @@ func TestTCPNativeErrorCodes(t *testing.T) {
 
 func TestSocketTableReleasesBudgetOnHandleLimit(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newTestComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +168,7 @@ var lookupBudgetComponent []byte
 
 func TestLookupSharesNetworkBudget(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newTestComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

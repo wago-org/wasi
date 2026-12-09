@@ -93,7 +93,7 @@ func TestHTTPGuestTLSBothPreviews(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newTestComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

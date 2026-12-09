@@ -25,7 +25,7 @@ func TestHTTPComponentsServeOverTCP(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			handler, err := wasi.NewHTTPHandler(ctx, tc.wasm)
+			handler, err := wasi.NewHTTPHandler(ctx, mustTestComponentRuntime(t, ctx), tc.wasm)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -64,7 +64,7 @@ func TestComponentSendsHTTPRequest(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
-			rt, err := component.NewRuntime(ctx)
+			rt, err := newTestComponentRuntime(t, ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -94,7 +94,7 @@ func TestComponentSendsHTTPRequest(t *testing.T) {
 func TestComponentForwardsHTTPRequest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	guest, err := wasi.NewComponent(ctx, p3HTTP, wasi.WithHTTPClient(roundTripFunc(func(*http.Request) (*http.Response, error) {
+	guest, err := wasi.NewComponent(ctx, mustTestComponentRuntime(t, ctx), p3HTTP, wasi.WithHTTPClient(roundTripFunc(func(*http.Request) (*http.Response, error) {
 		t.Error("the client transport received a forwarded request")
 		return nil, fmt.Errorf("unexpected client request")
 	})))
@@ -142,7 +142,7 @@ var p3HTTPServer []byte
 func TestComponentServesHTTP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newTestComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func TestComponentServesHTTP(t *testing.T) {
 func TestHTTPMiddlewareForwardsInboundRequest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	handler, err := wasi.NewHTTPHandler(ctx, p3HTTPServer, wasi.WithHTTPNext(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+	handler, err := wasi.NewHTTPHandler(ctx, mustTestComponentRuntime(t, ctx), p3HTTPServer, wasi.WithHTTPNext(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		defer req.Body.Close()
 		if req.Method != "POST" || req.URL.String() != "http://example.invalid/path?q=1" ||
 			req.Host != "example.invalid" || req.Header.Get("X-Client") != "inbound" {
@@ -218,7 +218,7 @@ func TestHTTPMiddlewareForwardsInboundRequest(t *testing.T) {
 func TestHTTPMiddlewareForwardsAsteriskTarget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	handler, err := wasi.NewHTTPHandler(ctx, p3HTTPServer, wasi.WithHTTPNext(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+	handler, err := wasi.NewHTTPHandler(ctx, mustTestComponentRuntime(t, ctx), p3HTTPServer, wasi.WithHTTPNext(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		defer req.Body.Close()
 		var wire bytes.Buffer
 		if err := req.Write(&wire); err != nil {

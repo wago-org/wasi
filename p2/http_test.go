@@ -42,7 +42,7 @@ func TestComponentSendsHTTPRequest(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
-			rt, err := component.NewRuntime(ctx)
+			rt, err := newTestComponentRuntime(t, ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -70,7 +70,7 @@ var p2HTTPServer []byte
 func TestComponentServesHTTP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newTestComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

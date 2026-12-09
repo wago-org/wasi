@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 
+	component "github.com/wago-org/component-model"
 	"github.com/wago-org/wago"
 	"github.com/wago-org/wasi/p1"
 )
@@ -26,16 +27,19 @@ type Command struct {
 	export    commandExport
 }
 
-// NewCommand prepares a WASI command (Preview 1, 2, or 3) for repeated runs.
-// Preview 1 compiles immediately; Preview 2 and Preview 3 compile on first run
-// and cache the compiled code. Options supplied here serve as defaults for
-// every Run call.
-func NewCommand(ctx context.Context, wasm []byte, opts ...Option) (*Command, error) {
+// NewCommand prepares a WASI command (Preview 1, 2, or 3) for repeated runs on
+// a caller-owned *component.Runtime. Preview 1 compiles immediately on
+// rt.Wago(); Preview 2 and Preview 3 compile on first run and cache the
+// compiled code. Close releases the compiled code without closing rt.
+func NewCommand(ctx context.Context, rt *component.Runtime, wasm []byte, opts ...Option) (*Command, error) {
 	if ctx == nil {
 		return nil, errors.New("wasi: nil context")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if rt == nil {
+		return nil, errors.New("wasi: nil runtime")
 	}
 	cfg, err := resolveConfig(opts, nil)
 	if err != nil {
@@ -46,13 +50,16 @@ func NewCommand(ctx context.Context, wasm []byte, opts ...Option) (*Command, err
 		if len(cfg.componentOpts) != 0 {
 			return nil, errors.New("wasi: component options require a Preview 2 or Preview 3 command")
 		}
-		core := wago.NewRuntime(cfg.runtimeOpts...)
+		core := rt.Wago()
+		if core == nil {
+			return nil, errors.New("wasi: nil wago runtime")
+		}
 		mod, err := core.Compile(wasm)
 		if err != nil {
-			return nil, errors.Join(err, core.Close())
+			return nil, err
 		}
 		if !mod.HasFunctionExport("_start") {
-			return nil, errors.Join(errors.New("wasi: Preview 1 command does not export _start"), mod.Close(), core.Close())
+			return nil, errors.Join(errors.New("wasi: Preview 1 command does not export _start"), mod.Close())
 		}
 		return &Command{core: core, module: mod, defaults: defaults}, nil
 	}
@@ -60,13 +67,7 @@ func NewCommand(ctx context.Context, wasm []byte, opts ...Option) (*Command, err
 	if err != nil {
 		return nil, err
 	}
-	adaptive := export.runtimeOptions(nil)
-	compOpts := make([]Option, 0, len(defaults)+1)
-	if len(adaptive) > 0 {
-		compOpts = append(compOpts, WithWagoOptions(adaptive...))
-	}
-	compOpts = append(compOpts, defaults...)
-	comp, err := NewComponent(ctx, wasm, compOpts...)
+	comp, err := NewComponent(ctx, rt, wasm, defaults...)
 	if err != nil {
 		return nil, err
 	}
@@ -114,8 +115,8 @@ func (c *Command) Run(ctx context.Context, opts ...Option) error {
 	return p1.RunCompiled(ctx, core, module, cfg.preview1())
 }
 
-// Close prevents new runs, waits for active runs, and releases the runtime
-// and compiled code.
+// Close prevents new runs, waits for active runs, and releases compiled code.
+// It does not close the caller-owned runtime passed to NewCommand.
 func (c *Command) Close() error {
 	if c == nil {
 		return nil
@@ -130,7 +131,7 @@ func (c *Command) Close() error {
 		c.mu.Unlock()
 		if core != nil {
 			c.active.Wait()
-			c.closeErr = errors.Join(module.Close(), core.Close())
+			c.closeErr = module.Close()
 		}
 	})
 	return c.closeErr

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 
+	component "github.com/wago-org/component-model"
+	"github.com/wago-org/wago"
 	"github.com/wago-org/wasi"
 )
 
@@ -26,7 +28,13 @@ func main() {
 }
 
 func run(ctx context.Context, wasm []byte, directory string) error {
-	return wasi.Run(ctx, wasm,
+	wagoRT := wago.NewRuntime()
+	defer wagoRT.Close()
+	rt, err := component.NewRuntime(ctx, wagoRT)
+	if err != nil {
+		return err
+	}
+	return wasi.Run(ctx, rt, wasm,
 		wasi.WithArgs("read-only-preopen"),
 		wasi.WithReadOnlyDir(directory, "/data"),
 	)

@@ -10,6 +10,6 @@ require (
 	golang.org/x/sys v0.30.0
 )
 
-require github.com/wago-org/component-model v0.1.8-0.20261209143041-f381c88a5fb2
+require github.com/wago-org/component-model v0.1.8-0.20261209152104-0203b76360ae
 
 require golang.org/x/text v0.22.0 // indirect
