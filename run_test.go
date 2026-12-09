@@ -43,12 +43,12 @@ func TestWITImportSurfaces(t *testing.T) {
 		}
 	})
 	t.Run("preview2-through-root", func(t *testing.T) {
-		if err := wasi.WithInstance(ctx, rt, preview2Imports, wasi.CommandConfig{}, instantiate); err != nil {
+		if err := wasi.WithInstance(ctx, rt, preview2Imports, instantiate); err != nil {
 			t.Fatal(err)
 		}
 	})
 	t.Run("preview3", func(t *testing.T) {
-		if err := wasi.WithInstance(ctx, rt, preview3Imports, wasi.CommandConfig{}, instantiate); err != nil {
+		if err := wasi.WithInstance(ctx, rt, preview3Imports, instantiate); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -71,21 +71,24 @@ func TestRunDetectsAllCommandPreviews(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			verify := func(run func(wasi.CommandConfig) error) {
+			verify := func(run func(...wasi.Option) error) {
 				t.Helper()
 				var stdout, stderr bytes.Buffer
 				random := bytes.NewReader(bytes.Repeat([]byte{1, 2, 3, 4, 5, 6, 7, 8}, 16))
 				initialRandom := random.Len()
 				wallReads := 0
-				if err := run(wasi.CommandConfig{
-					Args: []string{"command", "first"}, Env: []string{"WAGO_FLAVOR=local"},
-					Stdin: strings.NewReader("input\n"), Stdout: &stdout, Stderr: &stderr,
-					WallClock: func() time.Time {
+				if err := run(
+					wasi.Args("command", "first"),
+					wasi.Env("WAGO_FLAVOR", "local"),
+					wasi.Stdin(strings.NewReader("input\n")),
+					wasi.Stdout(&stdout),
+					wasi.Stderr(&stderr),
+					wasi.WallClock(func() time.Time {
 						wallReads++
 						return time.Unix(123, 456)
-					},
-					Random: random,
-				}); err != nil {
+					}),
+					wasi.Random(random),
+				); err != nil {
 					t.Fatal(err)
 				}
 				if test.usesSources && (wallReads == 0 || random.Len() == initialRandom) {
@@ -104,15 +107,15 @@ func TestRunDetectsAllCommandPreviews(t *testing.T) {
 			observeWorkers := func(rt *wago.Runtime) {
 				workers = rt.Config().FunctionWorkers()
 			}
-			verify(func(cfg wasi.CommandConfig) error {
-				return wasi.Run(ctx, wasm, cfg, observeWorkers)
+			verify(func(opts ...wasi.Option) error {
+				return wasi.Run(ctx, wasm, append(opts, wasi.RuntimeOptions(observeWorkers))...)
 			})
 			if workers != wantWorkers {
 				t.Fatalf("Run used worker policy %d, want %d", workers, wantWorkers)
 			}
 			workers = -1
 			commandBytes := append([]byte(nil), wasm...)
-			command, err := wasi.NewCommand(ctx, commandBytes, observeWorkers)
+			command, err := wasi.NewCommand(ctx, commandBytes, wasi.RuntimeOptions(observeWorkers))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -121,13 +124,13 @@ func TestRunDetectsAllCommandPreviews(t *testing.T) {
 				t.Fatalf("NewCommand used worker policy %d, want %d", workers, wantWorkers)
 			}
 			if wantWorkers == 0 {
-				verify(func(cfg wasi.CommandConfig) error {
-					return wasi.Run(ctx, wasm, cfg, wago.WithFunctionWorkers(1), observeWorkers)
+				verify(func(opts ...wasi.Option) error {
+					return wasi.Run(ctx, wasm, append(opts, wasi.RuntimeOptions(wago.WithFunctionWorkers(1), observeWorkers))...)
 				})
 				if workers != 1 {
 					t.Fatalf("Run with caller override used worker policy %d, want 1", workers)
 				}
-				override, err := wasi.NewCommand(ctx, wasm, wago.WithFunctionWorkers(1), observeWorkers)
+				override, err := wasi.NewCommand(ctx, wasm, wasi.RuntimeOptions(wago.WithFunctionWorkers(1), observeWorkers))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -140,27 +143,27 @@ func TestRunDetectsAllCommandPreviews(t *testing.T) {
 			}
 			clear(commandBytes)
 			for range 2 {
-				verify(func(cfg wasi.CommandConfig) error { return command.Run(ctx, cfg) })
+				verify(func(opts ...wasi.Option) error { return command.Run(ctx, opts...) })
 			}
-			limited := wasi.CommandConfig{Limits: wasi.Limits{MaxPollInputs: 65537}}
+			var limitOpts []wasi.Option
 			wantLimit := "MaxPollInputs exceeds 65536"
 			if test.name == "preview1" {
-				limited.Preview1Limits.MaxOpenFiles = 3
-				hostPath, err := os.Getwd()
-				if err != nil {
-					t.Fatal(err)
+				limitOpts = []wasi.Option{
+					wasi.WithPreview1Limits(wasi.Preview1Limits{MaxOpenFiles: 3}),
+					wasi.ReadOnlyDir(".", "/data"),
 				}
-				limited.Mounts = []wasi.Preopen{{GuestPath: "/data", HostPath: hostPath, Read: true}}
 				wantLimit = "preopens exceed maxOpenFiles 3"
+			} else {
+				limitOpts = []wasi.Option{wasi.WithLimits(wasi.Limits{MaxPollInputs: 65537})}
 			}
-			if err := command.Run(ctx, limited); err == nil || !strings.Contains(err.Error(), wantLimit) {
+			if err := command.Run(ctx, limitOpts...); err == nil || !strings.Contains(err.Error(), wantLimit) {
 				t.Fatalf("run with limits = %v, want %q", err, wantLimit)
 			}
 
 			if err := command.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if err := command.Run(ctx, wasi.CommandConfig{}); err == nil || !strings.Contains(err.Error(), "command is closed") {
+			if err := command.Run(ctx); err == nil || !strings.Contains(err.Error(), "command is closed") {
 				t.Fatalf("run after close = %v", err)
 			}
 			if err := command.Close(); err != nil {
@@ -178,8 +181,11 @@ func TestRunDetectsAllCommandPreviews(t *testing.T) {
 			cache := component.NewCompileCache()
 			defer cache.Close(ctx)
 			for range 2 {
-				verify(func(cfg wasi.CommandConfig) error {
-					return wasi.RunComponent(ctx, rt, wasm, cfg, component.WithCompileCache(cache))
+				verify(func(opts ...wasi.Option) error {
+					return wasi.Run(ctx, wasm, append(opts,
+						wasi.WithComponentService(rt),
+						wasi.ComponentOptions(component.WithCompileCache(cache)),
+					)...)
 				})
 			}
 		})
@@ -197,7 +203,7 @@ func TestPreparedComponentExports(t *testing.T) {
 	}
 	defer guest.Close()
 	clear(src)
-	names := guest.ExportNames()
+	names := guest.Exports()
 	if len(names) != 1 || names[0] != "wasi:cli/run@0.3" {
 		t.Fatalf("exports = %v, want [wasi:cli/run@0.3]", names)
 	}
@@ -208,7 +214,7 @@ func TestPreparedComponentExports(t *testing.T) {
 	if err := guest.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if guest.ExportNames() != nil || guest.InterfaceExports() != nil {
+	if guest.Exports() != nil || guest.InterfaceExports() != nil {
 		t.Fatal("closed component returned exports")
 	}
 }
@@ -226,33 +232,32 @@ func TestPreparedComponentReusesBinaryWithDifferentHostImports(t *testing.T) {
 	callbackError := errors.New("caller stopped")
 	for _, want := range []error{callbackError, nil} {
 		var resolution uint64
-		report := component.WithDeclaredImport("app", "report-resolution", func(_ context.Context, args []component.Value) ([]component.Value, error) {
-			resolution = args[0].(uint64)
-			return nil, nil
-		})
-		err := prepared.WithInstance(ctx, wasi.CommandConfig{}, func(in *component.Instance) error {
-			if _, err := in.Invoke(ctx, "report-clock"); err != nil {
+		err := prepared.WithInstance(ctx, func(in *component.Instance) error {
+			if _, err := in.Call(ctx, "report-clock"); err != nil {
 				return err
 			}
 			return want
-		}, report)
+		}, wasi.HostFunc("app", "report-resolution", func(r uint64) { resolution = r }))
 		if !errors.Is(err, want) || resolution != 1 {
 			t.Fatalf("component reported %d ns, error %v, want 1 ns and error %v", resolution, err, want)
 		}
 	}
 	var reported uint64
-	report := component.WithHostProcedure("app", "report-resolution", func(_ context.Context, resolution uint64) error {
-		reported = resolution
-		return nil
-	})
-	resolution, err := component.OneResult[uint64](prepared.Call(ctx, wasi.CommandConfig{}, "report-clock", nil, component.WithStrictHostImports(), report))
+	comp, err := wasi.NewComponent(ctx, reportClock,
+		wasi.HostFunc("app", "report-resolution", func(r uint64) { reported = r }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer comp.Close()
+	resolution, err := component.Call[uint64](ctx, comp, "report-clock")
 	if err != nil || resolution != 1 || reported != 1 {
 		t.Fatalf("direct call returned %d ns, reported %d ns, error %v, want 1 ns and 1 ns", resolution, reported, err)
 	}
 	if err := prepared.Close(); err != nil {
 		t.Fatal(err)
 	}
-	err = prepared.WithInstance(ctx, wasi.CommandConfig{}, func(*component.Instance) error {
+	err = prepared.WithInstance(ctx, func(*component.Instance) error {
 		t.Fatal("closed component called the callback")
 		return nil
 	})
@@ -267,13 +272,13 @@ func TestPreparedComponentAppliesCoreMemoryLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := wasi.NewComponentWithLimits(ctx, wasm, wasi.CoreLimits{MemoryBytes: 1})
+	prepared, err := wasi.NewComponent(ctx, wasm, wasi.MaxMemory(1))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer prepared.Close()
 
-	err = prepared.WithInstance(ctx, wasi.CommandConfig{}, func(*component.Instance) error {
+	err = prepared.WithInstance(ctx, func(*component.Instance) error {
 		t.Fatal("instantiated a core module beyond the memory limit")
 		return nil
 	})
@@ -308,16 +313,12 @@ func TestPreparedComponentKeepsConcurrentHostImportsSeparate(t *testing.T) {
 	for range guests {
 		go func() {
 			calls := 0
-			report := component.WithDeclaredImport("app", "report-resolution", func(_ context.Context, _ []component.Value) ([]component.Value, error) {
-				calls++
-				return nil, nil
-			})
-			err := prepared.WithInstance(ctx, wasi.CommandConfig{}, func(in *component.Instance) error {
+			err := prepared.WithInstance(ctx, func(in *component.Instance) error {
 				ready <- struct{}{}
 				<-start
-				_, err := in.Invoke(ctx, "report-clock")
+				_, err := in.Call(ctx, "report-clock")
 				return err
-			}, report)
+			}, wasi.HostFunc("app", "report-resolution", func(uint64) { calls++ }))
 			if err != nil {
 				results <- err
 				return
@@ -358,17 +359,15 @@ func TestPreparedComponentRejectsNewInstancesWhileClosing(t *testing.T) {
 	defer prepared.Close()
 	permit := make(chan struct{}, 1)
 	defer close(permit)
-	report := component.WithDeclaredImport("app", "report-resolution", func(context.Context, []component.Value) ([]component.Value, error) {
-		return nil, nil
-	})
+	report := wasi.HostFunc("app", "report-resolution", func(uint64) {})
 
 	entered := make(chan struct{})
 	active := make(chan error, 1)
 	go func() {
-		active <- prepared.WithInstance(ctx, wasi.CommandConfig{}, func(in *component.Instance) error {
+		active <- prepared.WithInstance(ctx, func(in *component.Instance) error {
 			close(entered)
 			<-permit
-			_, err := in.Invoke(ctx, "report-clock")
+			_, err := in.Call(ctx, "report-clock")
 			return err
 		}, report)
 	}()
@@ -385,7 +384,7 @@ func TestPreparedComponentRejectsNewInstancesWhileClosing(t *testing.T) {
 	probe := make(chan error, 1)
 	go func() {
 		for ctx.Err() == nil {
-			err := prepared.WithInstance(ctx, wasi.CommandConfig{}, func(*component.Instance) error { return nil }, report)
+			err := prepared.WithInstance(ctx, func(*component.Instance) error { return nil }, report)
 			if err != nil {
 				probe <- err
 				return
@@ -431,19 +430,19 @@ func TestPreparedPreview1CommandRejectsNewRunsWhileClosing(t *testing.T) {
 	active := make(chan error, 1)
 	var clockOnce sync.Once
 	go func() {
-		active <- cmd.Run(ctx, wasi.CommandConfig{
-			Args:   []string{"command", "first"},
-			Env:    []string{"WAGO_FLAVOR=local"},
-			Stdin:  strings.NewReader("input\n"),
-			Random: bytes.NewReader(make([]byte, 128)),
-			WallClock: func() time.Time {
+		active <- cmd.Run(ctx,
+			wasi.Args("command", "first"),
+			wasi.Env("WAGO_FLAVOR", "local"),
+			wasi.Stdin(strings.NewReader("input\n")),
+			wasi.Random(bytes.NewReader(make([]byte, 128))),
+			wasi.WallClock(func() time.Time {
 				clockOnce.Do(func() {
 					close(entered)
 					<-permit
 				})
 				return time.Unix(123, 456)
-			},
-		})
+			}),
+		)
 	}()
 	select {
 	case <-entered:
@@ -460,7 +459,7 @@ func TestPreparedPreview1CommandRejectsNewRunsWhileClosing(t *testing.T) {
 		for ctx.Err() == nil {
 			// Component options fail before executing any guest code, so this
 			// checks admission without launching another Preview 1 instance.
-			err := cmd.Run(ctx, wasi.CommandConfig{}, component.WithStrictHostImports())
+			err := cmd.Run(ctx, wasi.ComponentOptions(component.MaxHandles(16)))
 			if err == nil || !strings.Contains(err.Error(), "require a Preview 2 or Preview 3 command") {
 				probe <- err
 				return
@@ -524,11 +523,10 @@ func TestCommandBindsSeparateWASIInterfaceAliases(t *testing.T) {
 		exitCode   uint32
 	}{{250, 0}, {500, 1}, {250, 0}} {
 		var calls int
-		clock := component.WithDeclaredImport("custom-clock", "get-resolution", func(context.Context, []component.Value) ([]component.Value, error) {
+		err := command.Run(ctx, wasi.HostFunc("custom-clock", "get-resolution", func() uint64 {
 			calls++
-			return []component.Value{tc.resolution}, nil
-		})
-		err := command.Run(ctx, wasi.CommandConfig{}, component.WithStrictHostImports(), clock)
+			return tc.resolution
+		}))
 		if code, ok := wasi.ExitCode(err); !ok || code != tc.exitCode || calls != 1 {
 			t.Fatalf("resolution %d: exit %d, calls %d, error %v; want exit %d and one call", tc.resolution, code, calls, err, tc.exitCode)
 		}

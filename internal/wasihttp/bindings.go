@@ -4,19 +4,20 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync"
 
 	component "github.com/wago-org/component-model"
 )
 
 var errResources = errors.New("wasi http: resource limit reached")
 
-// Resources tracks host representations for one component instance. All table
-// operations are made by the instance driver, including resource destructors.
+// Resources tracks host representations for one component instance.
 type Resources[T any] struct {
 	Tag   uint32
 	Limit uint32
 	Close func(T) error
 
+	mu      sync.Mutex
 	values  map[uint32]T
 	next    uint32
 	handles *component.HandleTable
@@ -37,6 +38,8 @@ func (r *Resources[T]) Options(iface, name string) []component.Option {
 }
 
 func (r *Resources[T]) AddRep(value T) (uint32, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.next == math.MaxUint32 || uint64(len(r.values)) >= uint64(r.Limit) {
 		return 0, errResources
 	}
@@ -65,7 +68,9 @@ func (r *Resources[T]) AddOwned(value T) (uint32, error) {
 	}
 	handle, err := r.handles.TryNewOwn(r.Tag, rep)
 	if err != nil {
+		r.mu.Lock()
 		delete(r.values, rep)
+		r.mu.Unlock()
 		return 0, err
 	}
 	return handle, nil
@@ -84,11 +89,23 @@ func (r *Resources[T]) CloseOwned(handle uint32) error {
 	return nil
 }
 
-func (r *Resources[T]) Get(value component.Value) T { return r.values[value.(uint32)] }
+func (r *Resources[T]) Get(value component.Value) T {
+	rep, ok := value.(uint32)
+	if !ok {
+		var zero T
+		return zero
+	}
+	r.mu.Lock()
+	v := r.values[rep]
+	r.mu.Unlock()
+	return v
+}
 
 func (r *Resources[T]) Take(rep uint32) T {
+	r.mu.Lock()
 	value := r.values[rep]
 	delete(r.values, rep)
+	r.mu.Unlock()
 	return value
 }
 

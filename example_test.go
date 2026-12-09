@@ -14,17 +14,17 @@ var reportClock []byte
 
 func ExampleNewComponent() {
 	ctx := context.Background()
-	guest, err := wasi.NewComponent(ctx, reportClock)
+	guest, err := wasi.NewComponent(ctx, reportClock,
+		wasi.HostFunc("app", "report-resolution", func(resolution uint64) {
+			fmt.Printf("monotonic clock resolution: %d ns\n", resolution)
+		}),
+	)
 	if err != nil {
 		panic(err)
 	}
 	defer guest.Close()
 
-	report := component.WithHostProcedure("app", "report-resolution", func(_ context.Context, resolution uint64) error {
-		fmt.Printf("monotonic clock resolution: %d ns\n", resolution)
-		return nil
-	})
-	resolution, err := component.OneResult[uint64](guest.Call(ctx, wasi.CommandConfig{}, "report-clock", nil, component.WithStrictHostImports(), report))
+	resolution, err := component.Call[uint64](ctx, guest, "report-clock")
 	if err != nil {
 		panic(err)
 	}

@@ -21,9 +21,9 @@ import (
 	"github.com/wago-org/wasi/p3"
 )
 
-// HTTPHandler serves the same component with a fresh instance for each request
-// and a shared compile cache. Call Close outside requests. If you supplied a
-// component service, close the handler before closing that service.
+// HTTPHandler serves a Preview 2 or Preview 3 HTTP component with a fresh
+// instance for each request and reused compiled code. Call Close when the
+// server shuts down.
 type HTTPHandler struct {
 	mu        sync.Mutex
 	active    sync.WaitGroup
@@ -34,6 +34,10 @@ type HTTPHandler struct {
 }
 
 func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h == nil {
+		http.Error(w, "component handler is closed", http.StatusServiceUnavailable)
+		return
+	}
 	h.mu.Lock()
 	handler := h.handler
 	if handler == nil {
@@ -50,6 +54,9 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Close rejects new requests, waits for in-flight requests, and releases
 // cached compilation state.
 func (h *HTTPHandler) Close() error {
+	if h == nil {
+		return nil
+	}
 	h.closeOnce.Do(func() {
 		h.mu.Lock()
 		release := h.release
@@ -63,45 +70,40 @@ func (h *HTTPHandler) Close() error {
 	return h.closeErr
 }
 
-// NewHTTPHandler serves a Preview 2 or Preview 3 HTTP component. It selects
-// the preview from the exports, preferring Preview 3 when both are present.
-func NewHTTPHandler(components component.Service, wasm []byte, cfg CommandConfig, opts ...component.Option) (*HTTPHandler, error) {
-	exports, err := component.InterfaceExports(wasm)
+// NewHTTPHandler serves a Preview 2 or Preview 3 HTTP component using Go's
+// net/http. It detects the preview from the component's exports (preferring
+// Preview 3 if both are present), owns its runtime by default (or reuses a
+// shared service via WithComponentService), and creates a fresh instance per
+// request. Host functions and streams supplied here must be concurrency-safe.
+func NewHTTPHandler(ctx context.Context, wasm []byte, opts ...Option) (*HTTPHandler, error) {
+	cfg, err := resolveConfig(opts, nil)
 	if err != nil {
 		return nil, err
 	}
-	name, preview, err := selectHTTPHandlerExport(exports)
+	if cfg.service != nil {
+		exports, err := component.InterfaceExports(wasm)
+		if err != nil {
+			return nil, err
+		}
+		name, preview, err := selectHTTPHandlerExport(exports)
+		if err != nil {
+			return nil, err
+		}
+		cache := component.NewCompileCache()
+		release := func() error { return cache.Close(context.Background()) }
+		compOpts := append([]component.Option{component.WithCompileCache(cache)}, cfg.componentOpts...)
+		cfg.componentOpts = compOpts
+		return newHTTPHandler(cfg.service, wasm, cfg, name, preview, release)
+	}
+	guest, err := NewComponent(ctx, wasm, opts...)
 	if err != nil {
 		return nil, err
 	}
-	cache := component.NewCompileCache()
-	release := func() error { return cache.Close(context.Background()) }
-	options := append([]component.Option{component.WithCompileCache(cache)}, opts...)
-	return newHTTPHandler(components, wasm, cfg, name, preview, release, options...)
-}
-
-// PrepareHTTPHandler opens a Preview 2 or Preview 3 HTTP component and owns
-// its runtime. Each request gets a fresh instance and reuses the decoded
-// component and compiled code. Close the handler when the server shuts down.
-// Host functions and streams supplied here must support concurrent requests.
-func PrepareHTTPHandler(ctx context.Context, wasm []byte, cfg CommandConfig, opts ...component.Option) (*HTTPHandler, error) {
-	return PrepareHTTPHandlerWithLimits(ctx, wasm, cfg, CoreLimits{}, opts...)
-}
-
-// PrepareHTTPHandlerWithLimits is PrepareHTTPHandler with explicit aggregate
-// limits on live core instances and their declared maximum linear memory
-// across requests. Zero fields use the Component Model runtime defaults.
-func PrepareHTTPHandlerWithLimits(ctx context.Context, wasm []byte, cfg CommandConfig, limits CoreLimits, opts ...component.Option) (*HTTPHandler, error) {
-	guest, err := NewComponentWithLimits(ctx, wasm, limits)
-	if err != nil {
-		return nil, err
-	}
-	name, preview, err := selectHTTPHandlerExport(guest.prepared.InterfaceExports())
+	name, preview, err := selectHTTPHandlerExport(guest.InterfaceExports())
 	if err != nil {
 		return nil, errors.Join(err, guest.Close())
 	}
-	service := preparedService{prepared: guest.prepared}
-	return newHTTPHandler(service, nil, cfg, name, preview, guest.Close, opts...)
+	return newHTTPHandler(compiledService{compiled: guest.compiled}, nil, cfg, name, preview, guest.Close)
 }
 
 func selectHTTPHandlerExport(exports []component.InterfaceExport) (string, int, error) {
@@ -131,14 +133,14 @@ func selectHTTPHandlerExport(exports []component.InterfaceExport) (string, int, 
 	return "", 0, errors.New("wasi: component has no WASI HTTP handler export")
 }
 
-func newHTTPHandler(components component.Service, wasm []byte, cfg CommandConfig, name string, preview int, release func() error, opts ...component.Option) (*HTTPHandler, error) {
+func newHTTPHandler(components component.Service, wasm []byte, cfg runConfig, name string, preview int, release func() error) (*HTTPHandler, error) {
 	var handler http.Handler
 	var err error
 	if preview == 3 {
-		handler, err = p3.NewHTTPHandlerExport(components, wasm, name, cfg.preview3(), opts...)
+		handler, err = p3.NewHTTPHandlerExport(components, wasm, name, cfg.preview3(), cfg.componentOpts...)
 	} else {
-		cfg.Stdout, cfg.Stderr = commandconfig.OutputPair(cfg.Stdout, cfg.Stderr)
-		handler, err = p2.NewHTTPHandlerExport(components, wasm, name, cfg.preview2(), opts...)
+		cfg.stdout, cfg.stderr = commandconfig.OutputPair(cfg.stdout, cfg.stderr)
+		handler, err = p2.NewHTTPHandlerExport(components, wasm, name, cfg.preview2(), cfg.componentOpts...)
 	}
 	if err != nil {
 		return nil, errors.Join(err, release())
@@ -146,31 +148,62 @@ func newHTTPHandler(components component.Service, wasm []byte, cfg CommandConfig
 	return &HTTPHandler{handler: handler, release: release}, nil
 }
 
-// NewHTTPTransport builds an HTTP transport that uses the same TCP
-// backend as WASI sockets, including on TinyGo. The policy must allow
-// TCPConnect to the resolved address. A nil policy denies all connections,
-// and a nil lookup permits only numeric addresses. Share the transport
-// among requests using the same permissions, so connections can be reused
-// when supported by the host. The TinyGo transport uses HTTP/1.1 and system
-// libcurl for HTTPS on macOS and on Linux builds tagged wasi_libcurl.
-func NewHTTPTransport(policy SocketPolicy, lookup func(context.Context, string) ([]netip.Addr, error)) *HTTPTransport {
-	return newHTTPTransport(policy, lookup)
+// HTTPTransportOption configures an outbound WASI HTTPTransport.
+type HTTPTransportOption func(*httpTransportConfig)
+
+type httpTransportConfig struct {
+	policy     SocketPolicy
+	lookup     func(context.Context, string) ([]netip.Addr, error)
+	rootCAFile string
 }
 
-// HTTPTransportConfig configures outbound HTTP capabilities and trust.
-type HTTPTransportConfig struct {
-	SocketPolicy SocketPolicy
-	LookupIP     func(context.Context, string) ([]netip.Addr, error)
-	// RootCAFile supplies a PEM CA bundle for HTTPS with private trust roots.
-	// Leave it empty to use the host's default trust configuration.
-	RootCAFile string
+// WithTransportPolicy sets the SocketPolicy checked on every outbound TCP
+// connection. Nil denies all outbound connections.
+func WithTransportPolicy(policy SocketPolicy) HTTPTransportOption {
+	return func(c *httpTransportConfig) { c.policy = policy }
 }
 
-// NewHTTPTransportWithConfig builds a transport with optional custom HTTPS roots.
-func NewHTTPTransportWithConfig(cfg HTTPTransportConfig) (*HTTPTransport, error) {
-	transport := NewHTTPTransport(cfg.SocketPolicy, cfg.LookupIP)
-	if cfg.RootCAFile != "" {
-		if err := setHTTPTransportRootCA(transport, cfg.RootCAFile); err != nil {
+// WithTransportTCP permits outbound HTTP connections only to the listed
+// resolved endpoints.
+func WithTransportTCP(endpoints ...netip.AddrPort) HTTPTransportOption {
+	allowed := append([]netip.AddrPort(nil), endpoints...)
+	return WithTransportPolicy(func(_ context.Context, op SocketOperation, addr netip.AddrPort) bool {
+		if op != TCPConnect {
+			return false
+		}
+		for _, ep := range allowed {
+			if addr == ep {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// WithTransportDNS sets the DNS resolver used by the transport. Nil permits
+// only numeric IP literals.
+func WithTransportDNS(lookup func(context.Context, string) ([]netip.Addr, error)) HTTPTransportOption {
+	return func(c *httpTransportConfig) { c.lookup = lookup }
+}
+
+// WithRootCAFile configures a PEM CA bundle for HTTPS with private trust roots.
+func WithRootCAFile(path string) HTTPTransportOption {
+	return func(c *httpTransportConfig) { c.rootCAFile = path }
+}
+
+// NewHTTPTransport builds a pooled HTTP/HTTPS transport that enforces the
+// configured SocketPolicy on every resolved destination address. With no
+// options, all outbound connections are denied.
+func NewHTTPTransport(opts ...HTTPTransportOption) (*HTTPTransport, error) {
+	var cfg httpTransportConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	transport := newHTTPTransport(cfg.policy, cfg.lookup)
+	if cfg.rootCAFile != "" {
+		if err := setHTTPTransportRootCA(transport, cfg.rootCAFile); err != nil {
 			return nil, fmt.Errorf("wasi HTTP transport: load roots: %w", err)
 		}
 	}
@@ -200,6 +233,9 @@ func dialHTTP(ctx context.Context, network, address string, policy SocketPolicy,
 
 	var addresses []netip.Addr
 	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Zone() != "" {
+			return nil, os.ErrPermission
+		}
 		addresses = []netip.Addr{ip.Unmap()}
 	} else {
 		var failure wasiip.Failure

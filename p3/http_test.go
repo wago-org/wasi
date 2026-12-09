@@ -72,7 +72,7 @@ func TestComponentSendsHTTPRequest(t *testing.T) {
 			var output bytes.Buffer
 			cfg := p3.Config{HTTPTransport: test.transport, Stdin: strings.NewReader(test.input), Stdout: &output}
 			err = p3.WithInstance(ctx, rt, p3HTTP, cfg, func(in *component.Instance) error {
-				results, err := in.Invoke(ctx, "exercise", test.input != "")
+				results, err := in.Call(ctx, "exercise", test.input != "")
 				if err != nil {
 					return err
 				}
@@ -94,40 +94,43 @@ func TestComponentSendsHTTPRequest(t *testing.T) {
 func TestComponentForwardsHTTPRequest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	guest, err := wasi.NewComponent(ctx, p3HTTP)
+	guest, err := wasi.NewComponent(ctx, p3HTTP, wasi.HTTPClient(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Error("the client transport received a forwarded request")
+		return nil, fmt.Errorf("unexpected client request")
+	})))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer guest.Close()
-	cfg := wasi.CommandConfig{HTTPTransport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		t.Error("the client transport received a forwarded request")
-		return nil, fmt.Errorf("unexpected client request")
-	})}
-	results, err := guest.Call(ctx, cfg, "forward", []component.Value{false})
+	results, err := guest.Call(ctx, "forward", false)
 	if err != nil || len(results) != 1 || results[0] != uint32(15) {
 		t.Fatalf("forward without upstream returned %v, %v", results, err)
 	}
 
 	upload, download := strings.Repeat("ping", 35000), strings.Repeat("pong", 35000)
 	var output bytes.Buffer
-	cfg.Stdin = strings.NewReader(upload)
-	cfg.Stdout = &output
-	cfg.HTTPNext = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		defer req.Body.Close()
-		if req.Method != "GET" || req.URL.String() != "/" || req.Host != "" {
-			t.Errorf("forwarded target = %s %v, host %q", req.Method, req.URL, req.Host)
-		}
-		body, err := io.ReadAll(req.Body)
-		if err != nil || string(body) != upload {
-			return nil, fmt.Errorf("received %d of %d matching request bytes: %v", len(body), len(upload), err)
-		}
-		return &http.Response{
-			StatusCode: 201,
-			Body:       io.NopCloser(strings.NewReader(download)),
-			Trailer:    http.Header{"X-Trace": {"ready"}},
-		}, nil
-	})
-	results, err = guest.Call(ctx, cfg, "forward", []component.Value{true})
+	err = guest.WithInstance(ctx, func(in *component.Instance) error {
+		results, err = in.Call(ctx, "forward", true)
+		return err
+	},
+		wasi.Stdin(strings.NewReader(upload)),
+		wasi.Stdout(&output),
+		wasi.HTTPNext(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			defer req.Body.Close()
+			if req.Method != "GET" || req.URL.String() != "/" || req.Host != "" {
+				t.Errorf("forwarded target = %s %v, host %q", req.Method, req.URL, req.Host)
+			}
+			body, err := io.ReadAll(req.Body)
+			if err != nil || string(body) != upload {
+				return nil, fmt.Errorf("received %d of %d matching request bytes: %v", len(body), len(upload), err)
+			}
+			return &http.Response{
+				StatusCode: 201,
+				Body:       io.NopCloser(strings.NewReader(download)),
+				Trailer:    http.Header{"X-Trace": {"ready"}},
+			}, nil
+		})),
+	)
 	if err != nil || len(results) != 1 || results[0] != uint32(201) || output.String() != download {
 		t.Fatalf("forward returned %v, %v and wrote %d of %d matching response bytes", results, err, output.Len(), len(download))
 	}
@@ -159,7 +162,7 @@ func TestComponentServesHTTP(t *testing.T) {
 func TestHTTPMiddlewareForwardsInboundRequest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	cfg := wasi.CommandConfig{HTTPNext: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+	handler, err := wasi.NewHTTPHandler(ctx, p3HTTPServer, wasi.HTTPNext(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		defer req.Body.Close()
 		if req.Method != "POST" || req.URL.String() != "http://example.invalid/path?q=1" ||
 			req.Host != "example.invalid" || req.Header.Get("X-Client") != "inbound" {
@@ -185,8 +188,7 @@ func TestHTTPMiddlewareForwardsInboundRequest(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader("streamed reply")),
 			Trailer:    http.Header{"X-Download": {"done"}},
 		}, nil
-	})}
-	handler, err := wasi.PrepareHTTPHandler(ctx, p3HTTPServer, cfg)
+	})))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,19 +218,17 @@ func TestHTTPMiddlewareForwardsInboundRequest(t *testing.T) {
 func TestHTTPMiddlewareForwardsAsteriskTarget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	handler, err := wasi.PrepareHTTPHandler(ctx, p3HTTPServer, wasi.CommandConfig{
-		HTTPNext: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			defer req.Body.Close()
-			var wire bytes.Buffer
-			if err := req.Write(&wire); err != nil {
-				return nil, err
-			}
-			if !strings.HasPrefix(wire.String(), "OPTIONS * HTTP/1.1\r\nHost: example.invalid\r\n") {
-				return nil, fmt.Errorf("forwarded request = %q", wire.String())
-			}
-			return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
-		}),
-	})
+	handler, err := wasi.NewHTTPHandler(ctx, p3HTTPServer, wasi.HTTPNext(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		defer req.Body.Close()
+		var wire bytes.Buffer
+		if err := req.Write(&wire); err != nil {
+			return nil, err
+		}
+		if !strings.HasPrefix(wire.String(), "OPTIONS * HTTP/1.1\r\nHost: example.invalid\r\n") {
+			return nil, fmt.Errorf("forwarded request = %q", wire.String())
+		}
+		return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+	})))
 	if err != nil {
 		t.Fatal(err)
 	}

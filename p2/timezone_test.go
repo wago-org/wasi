@@ -33,7 +33,7 @@ func TestTimezoneOffset(t *testing.T) {
 		{fixed, 0, uint32(time.Second), 0},
 	} {
 		err := p2.WithInstance(ctx, rt, timezoneComponent, p2.Config{Timezone: test.location}, func(in *component.Instance) error {
-			got, err := in.Invoke(ctx, "offset", test.seconds, test.nanos)
+			got, err := in.Call(ctx, "offset", test.seconds, test.nanos)
 			if err == nil && (len(got) != 1 || got[0] != test.want) {
 				t.Errorf("offset(%v, %d, %d) = %v, want %d", test.location, test.seconds, test.nanos, got, test.want)
 			}

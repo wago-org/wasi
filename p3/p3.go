@@ -90,7 +90,7 @@ func RunExport(ctx context.Context, components component.Service, wasm []byte, c
 }
 
 func invokeRunExport(ctx context.Context, in *component.Instance, command string) error {
-	results, err := in.InvokeExport(ctx, command, "run")
+	results, err := in.CallExport(ctx, command, "run")
 	if err != nil {
 		var exit *ExitError
 		if errors.As(err, &exit) && exit.Code == 0 {
@@ -199,7 +199,7 @@ func hostOptions(cfg Config, lazy bool) []component.Option {
 		whenImported("wasi:clocks/", func() []component.Option {
 			return []component.Option{
 				whenImported(systemClockInterface+"@", func() []component.Option { return systemClockOptions(cfg.WallClock) }),
-				whenImported(monotonicClockInterface+"@", monotonicClockOptions),
+				whenImported(monotonicClockInterface+"@", func() []component.Option { return monotonicClockOptions(cfg.Limits.MaxPollables) }),
 				whenImported(timezoneInterface+"@", func() []component.Option { return timezoneOptions(cfg.Timezone) }),
 			}
 		}),

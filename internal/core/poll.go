@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync"
 	"time"
 
 	wago "github.com/wago-org/wago"
@@ -301,6 +302,11 @@ func (e *Plugin) waitSubscriptions(subs []pollSubscription, delay time.Duration,
 
 	type waitResult struct{ err error }
 	results := make(chan waitResult, len(subs)+1)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
 	hasWaiter := false
 	var files []pollFile
 	for i := range subs {
@@ -311,7 +317,7 @@ func (e *Plugin) waitSubscriptions(subs []pollSubscription, delay time.Duration,
 		object := streamObject(sub.entry, sub.typ)
 		if pollable, ok := object.(Pollable); ok {
 			hasWaiter = true
-			go func() { results <- waitResult{err: pollable.Wait(waitCtx)} }()
+			go func(p Pollable) { results <- waitResult{err: p.Wait(waitCtx)} }(pollable)
 			continue
 		}
 		if file, ok := object.(*os.File); ok {
@@ -329,7 +335,11 @@ func (e *Plugin) waitSubscriptions(subs []pollSubscription, delay time.Duration,
 	}
 	if len(files) != 0 {
 		hasWaiter = true
-		go func() { results <- waitResult{err: waitOSFiles(waitCtx, files)} }()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results <- waitResult{err: waitOSFiles(waitCtx, files)}
+		}()
 	}
 	if !hasWaiter {
 		if hasDeadline {

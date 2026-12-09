@@ -31,9 +31,7 @@ func TestReadOnlyPreopen(t *testing.T) {
 	}
 
 	// The guest detects when the host grants write access by mistake.
-	err := wasi.Run(ctx, command, wasi.CommandConfig{
-		Mounts: []wasi.Preopen{{GuestPath: "/data", HostPath: directory, Read: true, Write: true, MutateDirectory: true}},
-	})
+	err := wasi.Run(ctx, command, wasi.ReadWriteDir(directory, "/data"))
 	if code, ok := wasi.ExitCode(err); !ok || code != 1 {
 		t.Fatalf("writable mount returned %v, want guest exit status 1", err)
 	}

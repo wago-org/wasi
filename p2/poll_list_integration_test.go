@@ -24,14 +24,14 @@ func TestComponentPollsListOfBorrowedPollables(t *testing.T) {
 	}
 	defer rt.Close()
 	err = p2.WithInstance(ctx, rt, pollListComponent, p2.Config{}, func(in *component.Instance) error {
-		status, err := component.OneResult[uint32](in.Invoke(ctx, "poll"))
+		status, err := component.Call[uint32](ctx, in, "poll")
 		if err != nil {
 			return err
 		}
 		if status != 0 {
 			return fmt.Errorf("poll returned incorrect ready indexes")
 		}
-		_, err = in.Invoke(ctx, "wrong-resource")
+		_, err = in.Call(ctx, "wrong-resource")
 		if err == nil || !strings.Contains(err.Error(), "not pollable") {
 			return fmt.Errorf("expected resource type error, got %v", err)
 		}

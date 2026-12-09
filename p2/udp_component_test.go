@@ -39,7 +39,7 @@ func TestComponentSendsAndReceivesUDPWithSocketPolicy(t *testing.T) {
 	exercise := func(config p2.Config, want uint32) {
 		t.Helper()
 		err := p2.WithInstance(ctx, rt, udpComponent, config, func(in *component.Instance) error {
-			got, err := in.Invoke(ctx, "exercise", uint32(addr.Port()))
+			got, err := in.Call(ctx, "exercise", uint32(addr.Port()))
 			if err == nil && (len(got) != 1 || got[0] != want) {
 				t.Errorf("exercise returned %v, want [%d]", got, want)
 			}

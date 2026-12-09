@@ -34,7 +34,7 @@ func serve(address, path string) error {
 	if err != nil {
 		return err
 	}
-	handler, err := wasi.PrepareHTTPHandler(context.Background(), wasm, wasi.CommandConfig{})
+	handler, err := wasi.NewHTTPHandler(context.Background(), wasm)
 	if err != nil {
 		return err
 	}

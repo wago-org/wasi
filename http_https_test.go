@@ -70,19 +70,17 @@ func TestHTTPGuestTLSBothPreviews(t *testing.T) {
 	if ca == "" {
 		t.Fatal("missing WAGO_WASI_HTTPS_FIXTURE_CA")
 	}
-	cfg := wasi.HTTPTransportConfig{
-		RootCAFile: ca,
-		SocketPolicy: func(_ context.Context, op wasi.SocketOperation, address netip.AddrPort) bool {
-			return op == wasi.TCPConnect && address == peer
-		},
-		LookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
-			if host != "example.com" {
-				return nil, fmt.Errorf("unexpected lookup for %q", host)
-			}
-			return []netip.Addr{netip.MustParseAddr("192.0.2.1"), peer.Addr()}, nil
-		},
+	lookup := func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host != "example.com" {
+			return nil, fmt.Errorf("unexpected lookup for %q", host)
+		}
+		return []netip.Addr{netip.MustParseAddr("192.0.2.1"), peer.Addr()}, nil
 	}
-	transport, err := wasi.NewHTTPTransportWithConfig(cfg)
+	transport, err := wasi.NewHTTPTransport(
+		wasi.WithTransportTCP(peer),
+		wasi.WithTransportDNS(lookup),
+		wasi.WithRootCAFile(ca),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +99,7 @@ func TestHTTPGuestTLSBothPreviews(t *testing.T) {
 	}
 	defer rt.Close()
 	invoke := func(in *component.Instance, want uint32, args ...component.Value) error {
-		values, err := in.Invoke(ctx, "exercise", args...)
+		values, err := in.Call(ctx, "exercise", args...)
 		if err == nil && (len(values) != 1 || values[0] != want) {
 			return fmt.Errorf("guest returned %v, want [%d]", values, want)
 		}
@@ -125,7 +123,13 @@ func TestHTTPGuestTLSBothPreviews(t *testing.T) {
 	if !client.reused.Load() {
 		t.Fatal("Preview 3 did not reuse the connection released by Preview 2")
 	}
-	untrusted := wasi.NewHTTPTransport(cfg.SocketPolicy, cfg.LookupIP)
+	untrusted, err := wasi.NewHTTPTransport(
+		wasi.WithTransportTCP(peer),
+		wasi.WithTransportDNS(lookup),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer untrusted.CloseIdleConnections()
 	noCA := &fixtureHTTPTransport{transport: untrusted, authority: client.authority}
 	if err := p2.WithInstance(ctx, rt, preview2HTTPClient, p2.Config{HTTPTransport: noCA}, func(in *component.Instance) error {
@@ -163,7 +167,10 @@ func TestHTTPTransportHTTPSUsesSocketPolicyAndContext(t *testing.T) {
 		}
 		return []netip.Addr{endpoint.Addr()}, nil
 	}
-	denied := wasi.NewHTTPTransport(nil, lookup)
+	denied, err := wasi.NewHTTPTransport(wasi.WithTransportDNS(lookup))
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer denied.CloseIdleConnections()
 	if _, err := denied.RoundTrip(req); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("denied HTTPS returned %v", err)
@@ -189,9 +196,10 @@ func TestHTTPTransportHTTPSUsesSocketPolicyAndContext(t *testing.T) {
 		cancel()
 		<-release
 	}()
-	allowed := wasi.NewHTTPTransport(func(_ context.Context, operation wasi.SocketOperation, address netip.AddrPort) bool {
-		return operation == wasi.TCPConnect && address == endpoint
-	}, lookup)
+	allowed, err := wasi.NewHTTPTransport(wasi.WithTransportTCP(endpoint), wasi.WithTransportDNS(lookup))
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer allowed.CloseIdleConnections()
 	if _, err := allowed.RoundTrip(req); !errors.Is(err, context.Canceled) {
 		t.Errorf("canceled HTTPS returned %v", err)

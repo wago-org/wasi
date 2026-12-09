@@ -53,7 +53,9 @@ type pathWalkResult struct {
 }
 
 func walkUnder(dir *os.File, name string, flags int, mode uint32, follow bool, statLeaf func(*os.File, string) (os.FileInfo, error)) (pathWalkResult, error) {
+	const maxDotDotRestarts = 256
 	symlinks := 0
+	restarts := 0
 resolve:
 	for {
 		parts := strings.Split(name, "/")
@@ -66,6 +68,11 @@ resolve:
 				continue
 			}
 			if part == ".." {
+				restarts++
+				if restarts > maxDotDotRestarts {
+					cur.Close()
+					return pathWalkResult{}, hostFS.ELOOP
+				}
 				prefix := path.Clean(strings.Join(parts[:i], "/"))
 				cur.Close()
 				if prefix == "." {

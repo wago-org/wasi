@@ -113,16 +113,10 @@ func TestRunUsesConfiguredPreopen(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	host := t.TempDir()
-	cfg := wasi.CommandConfig{Mounts: []wasi.Preopen{{
-		GuestPath: "/data",
-		HostPath:  host,
-		Read:      true,
-	}}}
-	if err := wasi.Run(ctx, preopenCommand, cfg); err != nil {
+	if err := wasi.Run(ctx, preopenCommand, wasi.ReadOnlyDir(host, "/data")); err != nil {
 		t.Fatal(err)
 	}
-	cfg.Mounts[0].HostPath = filepath.Join(host, "missing")
-	if err := wasi.Run(ctx, preopenCommand, cfg); err == nil {
+	if err := wasi.Run(ctx, preopenCommand, wasi.ReadOnlyDir(filepath.Join(host, "missing"), "/data")); err == nil {
 		t.Fatal("missing host directory accepted")
 	}
 }
@@ -138,10 +132,7 @@ func TestRunCopiesFileThroughStreams(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(host, "input.txt"), input, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg := wasi.CommandConfig{Mounts: []wasi.Preopen{{
-		GuestPath: "/data", HostPath: host, Read: true, Write: true, MutateDirectory: true,
-	}}}
-	if err := wasi.Run(ctx, filesystemCommand, cfg); err != nil {
+	if err := wasi.Run(ctx, filesystemCommand, wasi.ReadWriteDir(host, "/data")); err != nil {
 		t.Fatal(err)
 	}
 	output, err := os.ReadFile(filepath.Join(host, "output.txt"))
@@ -164,9 +155,7 @@ func TestRunReadsDirectoryEntries(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(host, "file"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	err := wasi.Run(ctx, directoryCommand, wasi.CommandConfig{Mounts: []wasi.Preopen{{
-		GuestPath: "/data", HostPath: host, Read: true,
-	}}})
+	err := wasi.Run(ctx, directoryCommand, wasi.ReadOnlyDir(host, "/data"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +215,7 @@ func TestComponentSendsAndReceivesUDPWithPolicy(t *testing.T) {
 	exercise := func(config p3.Config, port uint16, want uint32) {
 		t.Helper()
 		err := p3.WithInstance(ctx, rt, udpComponent, config, func(in *component.Instance) error {
-			got, err := in.Invoke(ctx, "exercise", uint32(port))
+			got, err := in.Call(ctx, "exercise", uint32(port))
 			if err == nil && (len(got) != 1 || got[0] != want) {
 				t.Errorf("exercise returned %v, want %d", got, want)
 			}
@@ -329,7 +318,7 @@ func TestComponentCopiesTCPAfterDroppingSocket(t *testing.T) {
 		},
 	}
 	err = p3.WithInstance(ctx, rt, tcpComponent, config, func(in *component.Instance) error {
-		got, err := in.Invoke(ctx, "exercise", uint32(serverAddr.Port()))
+		got, err := in.Call(ctx, "exercise", uint32(serverAddr.Port()))
 		if err == nil && (len(got) != 1 || got[0] != uint32(0)) {
 			t.Errorf("exercise returned %v, want [0]", got)
 		}
@@ -402,7 +391,7 @@ func TestComponentAcceptsTCPAfterDroppingListener(t *testing.T) {
 		}
 	}()
 	err = p3.WithInstance(ctx, rt, tcpListenerComponent, config, func(in *component.Instance) error {
-		got, err := in.Invoke(ctx, "exercise")
+		got, err := in.Call(ctx, "exercise")
 		if err == nil && (len(got) != 1 || got[0] != uint32(0)) {
 			t.Errorf("exercise returned %v, want [0]", got)
 		}

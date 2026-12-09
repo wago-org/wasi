@@ -19,7 +19,6 @@ import (
 	component "github.com/wago-org/component-model"
 	"github.com/wago-org/wasi"
 	"github.com/wago-org/wasi/internal/socketnet"
-	"github.com/wago-org/wasi/p2"
 )
 
 //go:embed p2/testdata/http_server.wasm
@@ -42,10 +41,10 @@ func TestHTTPHandlerServesBothPreviewsAndCloses(t *testing.T) {
 		new  func([]byte) (*wasi.HTTPHandler, error)
 	}{
 		{"shared", func(wasm []byte) (*wasi.HTTPHandler, error) {
-			return wasi.NewHTTPHandler(components, wasm, wasi.CommandConfig{})
+			return wasi.NewHTTPHandler(ctx, wasm, wasi.WithComponentService(components))
 		}},
-		{"prepared", func(wasm []byte) (*wasi.HTTPHandler, error) {
-			return wasi.PrepareHTTPHandler(ctx, wasm, wasi.CommandConfig{})
+		{"owned", func(wasm []byte) (*wasi.HTTPHandler, error) {
+			return wasi.NewHTTPHandler(ctx, wasm)
 		}},
 	}
 	for _, tc := range []struct {
@@ -97,7 +96,7 @@ func TestPreparedHTTPHandlerAppliesCoreMemoryLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			handler, err := wasi.PrepareHTTPHandlerWithLimits(ctx, tc.wasm, wasi.CommandConfig{}, wasi.CoreLimits{MemoryBytes: 1})
+			handler, err := wasi.NewHTTPHandler(ctx, tc.wasm, wasi.MaxMemory(1))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -125,12 +124,8 @@ func (b *trackedRequestBody) Close() error {
 
 func TestPreview2HTTPClosesRequestIfResponseHandleCannotBeAllocated(t *testing.T) {
 	ctx := context.Background()
-	handler, err := wasi.PrepareHTTPHandler(ctx, preview2HTTP, wasi.CommandConfig{},
-		component.WithResourcesHook(func(table *component.HandleTable) {
-			if err := table.SetLimit(1); err != nil {
-				t.Fatal(err)
-			}
-		}))
+	handler, err := wasi.NewHTTPHandler(ctx, preview2HTTP,
+		wasi.ComponentOptions(component.MaxHandles(1)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +160,10 @@ func TestHTTPTransportUsesExplicitTCPCapability(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	denied := wasi.NewHTTPTransport(nil, nil)
+	denied, err := wasi.NewHTTPTransport()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer denied.CloseIdleConnections()
 	if _, err := denied.RoundTrip(req); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("denied request returned %v", err)
@@ -200,14 +198,18 @@ func TestHTTPTransportUsesExplicitTCPCapability(t *testing.T) {
 		server <- nil
 	}()
 
-	transport := wasi.NewHTTPTransport(func(_ context.Context, op p2.SocketOperation, addr netip.AddrPort) bool {
-		return op == p2.TCPConnect && addr == endpoint
-	}, func(_ context.Context, host string) ([]netip.Addr, error) {
-		if host != "manual.test" {
-			return nil, fmt.Errorf("unexpected lookup for %s", host)
-		}
-		return []netip.Addr{netip.MustParseAddr("192.0.2.1"), local}, nil
-	})
+	transport, err := wasi.NewHTTPTransport(
+		wasi.WithTransportTCP(endpoint),
+		wasi.WithTransportDNS(func(_ context.Context, host string) ([]netip.Addr, error) {
+			if host != "manual.test" {
+				return nil, fmt.Errorf("unexpected lookup for %s", host)
+			}
+			return []netip.Addr{netip.MustParseAddr("192.0.2.1"), local}, nil
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer transport.CloseIdleConnections()
 	for range 2 {
 		response, err := transport.RoundTrip(req)
@@ -262,9 +264,10 @@ func TestHTTPTransportReturnsEarlyResponseDuringUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.ContentLength = 100
-	transport := wasi.NewHTTPTransport(func(_ context.Context, op wasi.SocketOperation, addr netip.AddrPort) bool {
-		return op == wasi.TCPConnect && addr == endpoint
-	}, nil)
+	transport, err := wasi.NewHTTPTransport(wasi.WithTransportTCP(endpoint))
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer transport.CloseIdleConnections()
 	response, err := transport.RoundTrip(req)
 	if err != nil {

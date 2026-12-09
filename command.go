@@ -5,19 +5,19 @@ import (
 	"errors"
 	"sync"
 
-	component "github.com/wago-org/component-model"
 	"github.com/wago-org/wago"
 	"github.com/wago-org/wasi/p1"
 )
 
-// Command reuses one WASI command's runtime and compiled code. Each run
-// creates a new guest instance using the supplied configuration. Call Close
-// outside streams and host callbacks.
+// Command reuses one WASI command's runtime and compiled code. Each Run
+// creates a fresh guest instance using the default options supplied to
+// NewCommand plus any per-run options. Call Close outside streams and callbacks.
 type Command struct {
 	mu        sync.Mutex
 	active    sync.WaitGroup
 	closeOnce sync.Once
 	closeErr  error
+	defaults  []Option
 
 	core   *wago.Runtime
 	module *wago.Module
@@ -26,18 +26,27 @@ type Command struct {
 	export    commandExport
 }
 
-// NewCommand prepares a WASI command for repeated use. Preview 1 compiles
-// here. Preview 2 and Preview 3 compile on the first run and cache the code.
-// The caller can reuse or modify wasm after this call returns.
-func NewCommand(ctx context.Context, wasm []byte, opts ...wago.RuntimeOption) (*Command, error) {
+// NewCommand prepares a WASI command (Preview 1, 2, or 3) for repeated runs.
+// Preview 1 compiles immediately; Preview 2 and Preview 3 compile on first run
+// and cache the compiled code. Options supplied here serve as defaults for
+// every Run call.
+func NewCommand(ctx context.Context, wasm []byte, opts ...Option) (*Command, error) {
 	if ctx == nil {
 		return nil, errors.New("wasi: nil context")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	cfg, err := resolveConfig(opts, nil)
+	if err != nil {
+		return nil, err
+	}
+	defaults := append([]Option(nil), opts...)
 	if isPreview1Module(wasm) {
-		core := wago.NewRuntime(opts...)
+		if len(cfg.componentOpts) != 0 {
+			return nil, errors.New("wasi: component options require a Preview 2 or Preview 3 command")
+		}
+		core := wago.NewRuntime(cfg.runtimeOpts...)
 		mod, err := core.Compile(wasm)
 		if err != nil {
 			return nil, errors.Join(err, core.Close())
@@ -45,26 +54,38 @@ func NewCommand(ctx context.Context, wasm []byte, opts ...wago.RuntimeOption) (*
 		if !mod.HasFunctionExport("_start") {
 			return nil, errors.Join(errors.New("wasi: Preview 1 command does not export _start"), mod.Close(), core.Close())
 		}
-		return &Command{core: core, module: mod}, nil
+		return &Command{core: core, module: mod, defaults: defaults}, nil
 	}
 	export, err := findCommandExport(wasm)
 	if err != nil {
 		return nil, err
 	}
-	prepared, err := NewComponent(ctx, wasm, export.runtimeOptions(opts)...)
+	adaptive := export.runtimeOptions(nil)
+	compOpts := make([]Option, 0, len(defaults)+1)
+	if len(adaptive) > 0 {
+		compOpts = append(compOpts, RuntimeOptions(adaptive...))
+	}
+	compOpts = append(compOpts, defaults...)
+	comp, err := NewComponent(ctx, wasm, compOpts...)
 	if err != nil {
 		return nil, err
 	}
-	return &Command{component: prepared, export: export}, nil
+	return &Command{component: comp, export: export, defaults: defaults}, nil
 }
 
-// Run starts a fresh instance. Component options can supply custom host
-// imports for Preview 2 and Preview 3. When running concurrently, pass
-// independent or concurrency-safe streams and host callbacks.
-func (c *Command) Run(ctx context.Context, cfg CommandConfig, opts ...component.Option) error {
+// Run starts a fresh guest instance. Options supplied here extend or override
+// the defaults passed to NewCommand.
+func (c *Command) Run(ctx context.Context, opts ...Option) error {
+	if c == nil {
+		return errors.New("wasi: command is closed")
+	}
+	cfg, err := resolveConfig(c.defaults, opts)
+	if err != nil {
+		return err
+	}
 	if c.component != nil {
-		err := c.component.withPrepared(ctx, func(s preparedService) error {
-			return c.export.run(ctx, s, nil, cfg, opts...)
+		err := c.component.withCompiled(ctx, func(s compiledService) error {
+			return c.export.run(ctx, s, nil, cfg)
 		})
 		if err == errComponentClosed {
 			return errors.New("wasi: command is closed")
@@ -82,7 +103,7 @@ func (c *Command) Run(ctx context.Context, cfg CommandConfig, opts ...component.
 		c.mu.Unlock()
 		return errors.New("wasi: command is closed")
 	}
-	if len(opts) != 0 {
+	if len(cfg.componentOpts) != 0 {
 		c.mu.Unlock()
 		return errors.New("wasi: component options require a Preview 2 or Preview 3 command")
 	}
@@ -96,6 +117,9 @@ func (c *Command) Run(ctx context.Context, cfg CommandConfig, opts ...component.
 // Close prevents new runs, waits for active runs, and releases the runtime
 // and compiled code.
 func (c *Command) Close() error {
+	if c == nil {
+		return nil
+	}
 	if c.component != nil {
 		return c.component.Close()
 	}
