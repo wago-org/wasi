@@ -24,10 +24,18 @@ wago add wago-org/wasi
 
 ## Run a WASI command
 
-`wasi.Run` auto-detects Preview 1, Preview 2, or Preview 3 from the binary:
+Create and configure your own `*wago.Runtime` and `*component.Runtime`, then pass it to `wasi.Run` (which auto-detects Preview 1, Preview 2, or Preview 3 from the binary):
 
 ```go
-err := wasi.Run(ctx, wasm,
+wagoRT := wago.NewRuntime()
+defer wagoRT.Close()
+
+rt, err := component.NewRuntime(ctx, wagoRT)
+if err != nil {
+    return err
+}
+
+err = wasi.Run(ctx, rt, wasm,
     wasi.WithArgs("my-app", "--verbose"),
     wasi.WithEnv("MODE", "production"),
     wasi.WithStdout(os.Stdout),
@@ -35,6 +43,8 @@ err := wasi.Run(ctx, wasm,
     wasi.WithReadOnlyDir("./data", "/data"),
 )
 ```
+
+For core-only Preview 1 modules without a Component Model runtime, call `p1.Run(ctx, wagoRT, wasm, cfg)` or `p1.RunCompiled(ctx, wagoRT, mod, cfg)` directly.
 
 Read the guest exit code across all three previews with `wasi.ExitCode(err)`:
 
@@ -48,7 +58,7 @@ For repeated runs, compile once with `wasi.NewCommand`. Each `Run` gets a fresh
 guest instance and reuses the compiled code:
 
 ```go
-cmd, err := wasi.NewCommand(ctx, wasm,
+cmd, err := wasi.NewCommand(ctx, rt, wasm,
     wasi.WithReadOnlyDir("./data", "/data"),
 )
 if err != nil {
@@ -68,7 +78,7 @@ err = cmd.Run(ctx,
 standard `net/http`. Each request gets a fresh instance and reuses compiled code:
 
 ```go
-handler, err := wasi.NewHTTPHandler(ctx, wasm)
+handler, err := wasi.NewHTTPHandler(ctx, rt, wasm)
 if err != nil {
     return err
 }
@@ -89,17 +99,17 @@ if err != nil {
 }
 defer transport.CloseIdleConnections()
 
-handler, err := wasi.NewHTTPHandler(ctx, wasm, wasi.WithHTTPClient(transport))
+handler, err := wasi.NewHTTPHandler(ctx, rt, wasm, wasi.WithHTTPClient(transport))
 ```
 
 ## Run a custom WASI component
 
 Use `wasi.NewComponent` for components with custom exports or host functions.
 WASI interfaces are linked automatically; add your own Go functions with
-`wasi.HostFunc`:
+`wasi.WithHostFunc` or `wasi.WithImports`:
 
 ```go
-comp, err := wasi.NewComponent(ctx, wasm,
+comp, err := wasi.NewComponent(ctx, rt, wasm,
     wasi.WithHostFunc("app", "report-resolution", func(resolution uint64) {
         fmt.Printf("monotonic clock resolution: %d ns\n", resolution)
     }),
@@ -128,13 +138,13 @@ the same `wasi.Option` type:
 
 | Category | Options |
 | --- | --- |
-| Stdio | `Stdin(r)`, `Stdout(w)`, `Stderr(w)`, `InheritStdio()` |
-| Args & Env | `Args(args...)`, `Env(key, value)`, `EnvMap(m)` |
-| Filesystem | `ReadOnlyDir(host, guest)`, `ReadWriteDir(host, guest)`, `Mount(preopen)`, `InitialCWD(path)` |
-| Clocks & Random | `WallClock(fn)`, `Timezone(loc)`, `Random(r)` |
-| Networking & HTTP | `AllowTCP(addrs...)`, `WithSocketPolicy(fn)`, `DNS(fn)`, `HTTPClient(rt)`, `HTTPNext(rt)` |
-| Custom Host Imports | `HostFunc(iface, name, fn)`, `ComponentOptions(opts...)` |
-| Resource Limits | `MaxInstances(n)`, `MaxMemory(bytes)`, `WithLimits(l)`, `WithPreview1Limits(l)` |
+| Stdio | `WithStdin(r)`, `WithStdout(w)`, `WithStderr(w)`, `WithInheritStdio()` |
+| Args & Env | `WithArgs(args...)`, `WithEnv(key, value)`, `WithEnvMap(m)` |
+| Filesystem | `WithReadOnlyDir(host, guest)`, `WithReadWriteDir(host, guest)`, `WithMount(preopen)`, `WithInitialCWD(path)` |
+| Clocks & Random | `WithWallClock(fn)`, `WithTimezone(loc)`, `WithRandom(r)` |
+| Networking & HTTP | `WithAllowTCP(addrs...)`, `WithSocketPolicy(fn)`, `WithDNS(fn)`, `WithHTTPClient(rt)`, `WithHTTPNext(rt)` |
+| Custom Host Imports | `WithImports(imp)`, `WithHostFunc(iface, name, fn)`, `WithComponentOptions(opts...)` |
+| Resource Limits | `WithLimits(l)`, `WithPreview1Limits(l)` |
 
 ## Security and confinement
 

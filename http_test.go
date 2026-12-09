@@ -30,7 +30,7 @@ var preview3HTTP []byte
 func TestHTTPHandlerServesBothPreviewsAndCloses(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	components, err := component.NewRuntime(ctx)
+	components, err := newTestComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,11 +40,11 @@ func TestHTTPHandlerServesBothPreviewsAndCloses(t *testing.T) {
 		name string
 		new  func([]byte) (*wasi.HTTPHandler, error)
 	}{
-		{"shared", func(wasm []byte) (*wasi.HTTPHandler, error) {
-			return wasi.NewHTTPHandler(ctx, wasm, wasi.WithRuntime(components))
+		{"runtime", func(wasm []byte) (*wasi.HTTPHandler, error) {
+			return wasi.NewHTTPHandler(ctx, components, wasm)
 		}},
-		{"owned", func(wasm []byte) (*wasi.HTTPHandler, error) {
-			return wasi.NewHTTPHandler(ctx, wasm)
+		{"service", func(wasm []byte) (*wasi.HTTPHandler, error) {
+			return wasi.NewHTTPHandler(ctx, struct{ component.Service }{components}, wasm)
 		}},
 	}
 	for _, tc := range []struct {
@@ -96,7 +96,8 @@ func TestPreparedHTTPHandlerAppliesCoreMemoryLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			handler, err := wasi.NewHTTPHandler(ctx, tc.wasm, wasi.WithMaxMemory(1))
+			rt := mustTestComponentRuntime(t, ctx, component.WithMaxMemory(1))
+			handler, err := wasi.NewHTTPHandler(ctx, rt, tc.wasm)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -124,7 +125,8 @@ func (b *trackedRequestBody) Close() error {
 
 func TestPreview2HTTPClosesRequestIfResponseHandleCannotBeAllocated(t *testing.T) {
 	ctx := context.Background()
-	handler, err := wasi.NewHTTPHandler(ctx, preview2HTTP,
+	rt := mustTestComponentRuntime(t, ctx)
+	handler, err := wasi.NewHTTPHandler(ctx, rt, preview2HTTP,
 		wasi.WithComponentOptions(component.WithMaxHandles(1)))
 	if err != nil {
 		t.Fatal(err)

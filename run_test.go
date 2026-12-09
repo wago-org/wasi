@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -31,7 +30,7 @@ var preview3Imports []byte
 
 func TestWITImportSurfaces(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newTestComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,49 +97,16 @@ func TestRunDetectsAllCommandPreviews(t *testing.T) {
 					t.Errorf("stdout = %q, stderr = %q; want %q and %q", &stdout, &stderr, test.stdout, test.stderr)
 				}
 			}
-			workers := -1
-			wantWorkers := 1
-			if strings.HasPrefix(test.name, "preview3") ||
-				runtime.Compiler == "tinygo" && strings.HasPrefix(test.name, "preview2") {
-				wantWorkers = 0
-			}
-			observeWorkers := func(rt *wago.Runtime) {
-				workers = rt.Config().FunctionWorkers()
-			}
+			rt := mustTestComponentRuntime(t, ctx)
 			verify(func(opts ...wasi.Option) error {
-				return wasi.Run(ctx, wasm, append(opts, wasi.WithWagoOptions(observeWorkers))...)
+				return wasi.Run(ctx, rt, wasm, opts...)
 			})
-			if workers != wantWorkers {
-				t.Fatalf("Run used worker policy %d, want %d", workers, wantWorkers)
-			}
-			workers = -1
 			commandBytes := append([]byte(nil), wasm...)
-			command, err := wasi.NewCommand(ctx, commandBytes, wasi.WithWagoOptions(observeWorkers))
+			command, err := wasi.NewCommand(ctx, rt, commandBytes)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer command.Close()
-			if workers != wantWorkers {
-				t.Fatalf("NewCommand used worker policy %d, want %d", workers, wantWorkers)
-			}
-			if wantWorkers == 0 {
-				verify(func(opts ...wasi.Option) error {
-					return wasi.Run(ctx, wasm, append(opts, wasi.WithWagoOptions(wago.WithFunctionWorkers(1), observeWorkers))...)
-				})
-				if workers != 1 {
-					t.Fatalf("Run with caller override used worker policy %d, want 1", workers)
-				}
-				override, err := wasi.NewCommand(ctx, wasm, wasi.WithWagoOptions(wago.WithFunctionWorkers(1), observeWorkers))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := override.Close(); err != nil {
-					t.Fatal(err)
-				}
-				if workers != 1 {
-					t.Fatalf("NewCommand with caller override used worker policy %d, want 1", workers)
-				}
-			}
 			clear(commandBytes)
 			for range 2 {
 				verify(func(opts ...wasi.Option) error { return command.Run(ctx, opts...) })
@@ -173,17 +139,11 @@ func TestRunDetectsAllCommandPreviews(t *testing.T) {
 			if test.name == "preview1" {
 				return
 			}
-			rt, err := component.NewRuntime(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer rt.Close()
 			cache := component.NewCompileCache()
 			defer cache.Close(ctx)
 			for range 2 {
 				verify(func(opts ...wasi.Option) error {
-					return wasi.Run(ctx, wasm, append(opts,
-						wasi.WithRuntime(rt),
+					return wasi.Run(ctx, rt, wasm, append(opts,
 						wasi.WithComponentOptions(component.WithCompileCache(cache)),
 					)...)
 				})
@@ -197,7 +157,8 @@ func TestPreparedComponentExports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	guest, err := wasi.NewComponent(context.Background(), src)
+	rt := mustTestComponentRuntime(t, context.Background())
+	guest, err := wasi.NewComponent(context.Background(), rt, src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,8 +182,9 @@ func TestPreparedComponentExports(t *testing.T) {
 
 func TestPreparedComponentReusesBinaryWithDifferentHostImports(t *testing.T) {
 	ctx := context.Background()
+	rt := mustTestComponentRuntime(t, ctx)
 	wasm := bytes.Clone(reportClock)
-	prepared, err := wasi.NewComponent(ctx, wasm)
+	prepared, err := wasi.NewComponent(ctx, rt, wasm)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +205,7 @@ func TestPreparedComponentReusesBinaryWithDifferentHostImports(t *testing.T) {
 		}
 	}
 	var reported uint64
-	comp, err := wasi.NewComponent(ctx, reportClock,
+	comp, err := wasi.NewComponent(ctx, rt, reportClock,
 		wasi.WithHostFunc("app", "report-resolution", func(r uint64) { reported = r }),
 	)
 	if err != nil {
@@ -272,7 +234,8 @@ func TestPreparedComponentAppliesCoreMemoryLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := wasi.NewComponent(ctx, wasm, wasi.WithMaxMemory(1))
+	rt := mustTestComponentRuntime(t, ctx, component.WithMaxMemory(1))
+	prepared, err := wasi.NewComponent(ctx, rt, wasm)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +253,8 @@ func TestPreparedComponentAppliesCoreMemoryLimit(t *testing.T) {
 func TestPreparedComponentKeepsConcurrentHostImportsSeparate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	prepared, err := wasi.NewComponent(ctx, reportClock)
+	rt := mustTestComponentRuntime(t, ctx)
+	prepared, err := wasi.NewComponent(ctx, rt, reportClock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +316,8 @@ func TestPreparedComponentKeepsConcurrentHostImportsSeparate(t *testing.T) {
 func TestPreparedComponentRejectsNewInstancesWhileClosing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	prepared, err := wasi.NewComponent(ctx, reportClock)
+	rt := mustTestComponentRuntime(t, ctx)
+	prepared, err := wasi.NewComponent(ctx, rt, reportClock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,11 +380,12 @@ func TestPreparedComponentRejectsNewInstancesWhileClosing(t *testing.T) {
 func TestPreparedPreview1CommandRejectsNewRunsWhileClosing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	rt := mustTestComponentRuntime(t, ctx)
 	wasm, err := os.ReadFile("p1/testdata/rust_smoke.wasm")
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd, err := wasi.NewCommand(ctx, wasm)
+	cmd, err := wasi.NewCommand(ctx, rt, wasm)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,6 +455,7 @@ func TestPreparedPreview1CommandRejectsNewRunsWhileClosing(t *testing.T) {
 
 func TestNewCommandRequiresCommandExport(t *testing.T) {
 	ctx := context.Background()
+	rt := mustTestComponentRuntime(t, ctx)
 	for _, test := range []struct {
 		wasm []byte
 		want string
@@ -497,7 +464,7 @@ func TestNewCommandRequiresCommandExport(t *testing.T) {
 		{preview2Imports, "no WASI command export"},
 		{preview3Imports, "no WASI command export"},
 	} {
-		command, err := wasi.NewCommand(ctx, test.wasm)
+		command, err := wasi.NewCommand(ctx, rt, test.wasm)
 		if command != nil {
 			command.Close()
 			t.Fatal("accepted a binary with no WASI command export")
@@ -513,7 +480,8 @@ var aliasedClocksCommand []byte
 
 func TestCommandBindsSeparateWASIInterfaceAliases(t *testing.T) {
 	ctx := context.Background()
-	command, err := wasi.NewCommand(ctx, aliasedClocksCommand)
+	rt := mustTestComponentRuntime(t, ctx)
+	command, err := wasi.NewCommand(ctx, rt, aliasedClocksCommand)
 	if err != nil {
 		t.Fatal(err)
 	}

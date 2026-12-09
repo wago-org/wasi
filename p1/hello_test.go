@@ -129,7 +129,7 @@ func TestProviderExecutesWithFineGrainedGuestPolicy(t *testing.T) {
 
 func TestRun(t *testing.T) {
 	var out bytes.Buffer
-	err := p1.Run(context.Background(), wasiHelloWasm, p1.Config{Stdout: &out})
+	err := p1.Run(context.Background(), newTestWagoRuntime(t), wasiHelloWasm, p1.Config{Stdout: &out})
 	if err != nil || out.String() != "hello, wasi\n" {
 		t.Fatalf("Run = %q, %v", out.String(), err)
 	}
@@ -139,7 +139,7 @@ func TestRun(t *testing.T) {
 var nonCommandStart []byte
 
 func TestRunRejectsNonCommandBeforeStart(t *testing.T) {
-	err := p1.Run(context.Background(), nonCommandStart, p1.Config{})
+	err := p1.Run(context.Background(), newTestWagoRuntime(t), nonCommandStart, p1.Config{})
 	if err == nil || !strings.Contains(err.Error(), "does not export _start") {
 		t.Fatalf("Run = %v, want missing _start error before the start function executes", err)
 	}

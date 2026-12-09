@@ -13,7 +13,6 @@ import (
 	"time"
 
 	component "github.com/wago-org/component-model"
-	"github.com/wago-org/wago"
 	"github.com/wago-org/wasi/internal/core"
 	"github.com/wago-org/wasi/p1"
 	"github.com/wago-org/wasi/p2"
@@ -47,11 +46,7 @@ type runConfig struct {
 	httpTransport  http.RoundTripper
 	httpNext       http.RoundTripper
 
-	maxInstances   uint32
-	maxMemoryBytes uint64
-	runtimeOpts    []wago.RuntimeOption
-	componentOpts  []component.Option
-	service        component.Service
+	componentOpts []component.Option
 
 	err error
 }
@@ -92,23 +87,6 @@ func (c *runConfig) setErr(err error) {
 	if c.err == nil {
 		c.err = err
 	}
-}
-
-func (c *runConfig) componentRuntimeOptions(extra ...wago.RuntimeOption) []component.RuntimeOption {
-	var opts []component.RuntimeOption
-	if c.maxInstances != 0 {
-		opts = append(opts, component.WithMaxInstances(c.maxInstances))
-	}
-	if c.maxMemoryBytes != 0 {
-		opts = append(opts, component.WithMaxMemory(c.maxMemoryBytes))
-	}
-	if len(extra) > 0 || len(c.runtimeOpts) > 0 {
-		wagoOpts := make([]wago.RuntimeOption, 0, len(extra)+len(c.runtimeOpts))
-		wagoOpts = append(wagoOpts, extra...)
-		wagoOpts = append(wagoOpts, c.runtimeOpts...)
-		opts = append(opts, component.WithWagoOptions(wagoOpts...))
-	}
-	return opts
 }
 
 func (c *runConfig) preview1() p1.Config {
@@ -370,25 +348,6 @@ func WithComponentOptions(opts ...component.Option) Option {
 	return func(c *runConfig) { c.componentOpts = append(c.componentOpts, copied...) }
 }
 
-// WithWagoOptions forwards low-level Wago runtime options (such as
-// wago.WithFunctionWorkers), matching component.WithWagoOptions.
-func WithWagoOptions(opts ...wago.RuntimeOption) Option {
-	copied := append([]wago.RuntimeOption(nil), opts...)
-	return func(c *runConfig) { c.runtimeOpts = append(c.runtimeOpts, copied...) }
-}
-
-// WithMaxInstances caps live core instances for components created by this call,
-// matching component.WithMaxInstances.
-func WithMaxInstances(n uint32) Option {
-	return func(c *runConfig) { c.maxInstances = n }
-}
-
-// WithMaxMemory caps aggregate declared maximum linear memory in bytes for
-// components created by this call, matching component.WithMaxMemory.
-func WithMaxMemory(bytes uint64) Option {
-	return func(c *runConfig) { c.maxMemoryBytes = bytes }
-}
-
 // WithLimits bounds host resources owned by each Preview 2 or Preview 3 instance.
 func WithLimits(limits Limits) Option {
 	return func(c *runConfig) { c.limits = limits }
@@ -397,10 +356,4 @@ func WithLimits(limits Limits) Option {
 // WithPreview1Limits bounds host resources owned by each Preview 1 instance.
 func WithPreview1Limits(limits Preview1Limits) Option {
 	return func(c *runConfig) { c.p1Limits = limits }
-}
-
-// WithRuntime reuses an existing *component.Runtime (or any component.Service)
-// instead of creating a private runtime.
-func WithRuntime(rt component.Service) Option {
-	return func(c *runConfig) { c.service = rt }
 }

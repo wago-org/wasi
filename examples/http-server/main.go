@@ -9,6 +9,8 @@ import (
 	"os"
 	"time"
 
+	component "github.com/wago-org/component-model"
+	"github.com/wago-org/wago"
 	"github.com/wago-org/wasi"
 )
 
@@ -26,6 +28,7 @@ func main() {
 }
 
 func serve(address, path string) error {
+	ctx := context.Background()
 	addr, err := netip.ParseAddrPort(address)
 	if err != nil {
 		return err
@@ -34,7 +37,13 @@ func serve(address, path string) error {
 	if err != nil {
 		return err
 	}
-	handler, err := wasi.NewHTTPHandler(context.Background(), wasm)
+	wagoRT := wago.NewRuntime()
+	defer wagoRT.Close()
+	rt, err := component.NewRuntime(ctx, wagoRT)
+	if err != nil {
+		return err
+	}
+	handler, err := wasi.NewHTTPHandler(ctx, rt, wasm)
 	if err != nil {
 		return err
 	}

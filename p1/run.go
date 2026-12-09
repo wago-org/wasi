@@ -8,17 +8,19 @@ import (
 	"github.com/wago-org/wago"
 )
 
-// Run executes a Preview 1 command and releases its instance and compiled
-// module. A nonzero WASI exit is returned as *wago.ExitError.
-func Run(ctx context.Context, wasm []byte, cfg Config, options ...wago.RuntimeOption) (err error) {
+// Run compiles and executes a Preview 1 command on a caller-owned *wago.Runtime,
+// releasing its instance and compiled module before returning. The caller
+// retains ownership of rt. A nonzero WASI exit is returned as *wago.ExitError.
+func Run(ctx context.Context, rt *wago.Runtime, wasm []byte, cfg Config) (err error) {
 	if ctx == nil {
 		return fmt.Errorf("wasi p1: nil context")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	rt := wago.NewRuntime(options...)
-	defer func() { err = errors.Join(err, rt.Close()) }()
+	if rt == nil {
+		return fmt.Errorf("wasi p1: nil runtime")
+	}
 	mod, err := rt.Compile(wasm)
 	if err != nil {
 		return err

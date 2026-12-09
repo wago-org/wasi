@@ -10,42 +10,38 @@ import (
 
 var errComponentClosed = errors.New("wasi: component is closed")
 
-// Component owns a runtime and compiled code for one WASI component binary.
-// Each Call or WithInstance creates a fresh guest instance with WASI imports
-// and any configured host functions.
+// Component holds compiled code for one WASI component binary on a
+// caller-owned *component.Runtime. Each Call or WithInstance creates a fresh
+// guest instance with WASI imports and any configured host functions.
 type Component struct {
 	mu        sync.Mutex
 	active    sync.WaitGroup
 	closeOnce sync.Once
 	closeErr  error
 	defaults  []Option
-	runtime   *component.Runtime
 	compiled  *component.Component
 }
 
-// NewComponent copies and decodes a component for repeated use with WASI.
-// Core modules compile on first instantiation and are reused until Close.
-// Options supplied here apply to every instance; use MaxInstances, MaxMemory,
-// RuntimeOptions, HostFunc, ReadOnlyDir, etc.
-func NewComponent(ctx context.Context, wasm []byte, opts ...Option) (*Component, error) {
+// NewComponent copies and decodes a component on a caller-owned
+// *component.Runtime for repeated use with WASI. Core modules compile on first
+// instantiation and are reused until Close. Close releases compiled code
+// without closing rt.
+func NewComponent(ctx context.Context, rt *component.Runtime, wasm []byte, opts ...Option) (*Component, error) {
 	if ctx == nil {
 		return nil, errors.New("wasi: nil context")
 	}
-	cfg, err := resolveConfig(opts, nil)
-	if err != nil {
-		return nil, err
+	if rt == nil {
+		return nil, errors.New("wasi: nil runtime")
 	}
-	rt, err := component.NewRuntime(ctx, cfg.componentRuntimeOptions()...)
-	if err != nil {
+	if _, err := resolveConfig(opts, nil); err != nil {
 		return nil, err
 	}
 	compiled, err := rt.Compile(ctx, wasm)
 	if err != nil {
-		return nil, errors.Join(err, rt.Close())
+		return nil, err
 	}
 	return &Component{
 		defaults: append([]Option(nil), opts...),
-		runtime:  rt,
 		compiled: compiled,
 	}, nil
 }
@@ -140,7 +136,7 @@ func (c *Component) withCompiled(ctx context.Context, run func(compiledService) 
 		return err
 	}
 	c.mu.Lock()
-	if c.runtime == nil {
+	if c.compiled == nil {
 		c.mu.Unlock()
 		return errComponentClosed
 	}
@@ -154,20 +150,20 @@ func (c *Component) withCompiled(ctx context.Context, run func(compiledService) 
 	return run(s)
 }
 
-// Close prevents new instances, waits for active callbacks, and releases the
-// runtime and compiled code.
+// Close prevents new instances, waits for active callbacks, and releases
+// compiled code without closing the caller-owned runtime.
 func (c *Component) Close() error {
 	if c == nil {
 		return nil
 	}
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
-		rt, compiled := c.runtime, c.compiled
-		c.runtime, c.compiled = nil, nil
+		compiled := c.compiled
+		c.compiled = nil
 		c.mu.Unlock()
-		if rt != nil {
+		if compiled != nil {
 			c.active.Wait()
-			c.closeErr = errors.Join(compiled.Close(), rt.Close())
+			c.closeErr = compiled.Close()
 		}
 	})
 	return c.closeErr

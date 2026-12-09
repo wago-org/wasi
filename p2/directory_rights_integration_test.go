@@ -17,7 +17,7 @@ var directoryRightsComponent []byte
 
 func TestComponentDirectoryMutationRights(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newTestComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

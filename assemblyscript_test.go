@@ -43,7 +43,7 @@ func TestAssemblyScriptPreview2Commands(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()
-			command, err := wasi.NewCommand(ctx, test.wasm)
+			command, err := wasi.NewCommand(ctx, mustTestComponentRuntime(t, ctx), test.wasm)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -33,7 +33,7 @@ func TestOptionValidationRejectsInvalidInputs(t *testing.T) {
 		{"empty host dir", wasi.WithReadOnlyDir("", "/data"), "empty host directory"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := wasi.Run(ctx, wasm, tc.opt)
+			err := wasi.Run(ctx, mustTestComponentRuntime(t, ctx), wasm, tc.opt)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Run error = %v, want %q", err, tc.want)
 			}
@@ -48,7 +48,7 @@ func TestCommandDefaultOptionsAndEnvMap(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cmd, err := wasi.NewCommand(ctx, wasm,
+	cmd, err := wasi.NewCommand(ctx, mustTestComponentRuntime(t, ctx), wasm,
 		wasi.WithArgs("command", "first"),
 		wasi.WithEnvMap(map[string]string{"WAGO_FLAVOR": "local"}),
 	)

@@ -54,9 +54,17 @@ func WithInstance(ctx context.Context, components component.Service, wasm []byte
 }
 
 // Run executes a WASI command (Preview 1, Preview 2, or Preview 3, detected
-// automatically from wasm) and closes all runtime state before returning.
-// For repeated runs of the same binary, use NewCommand.
-func Run(ctx context.Context, wasm []byte, opts ...Option) (err error) {
+// automatically from wasm) on the caller-owned *component.Runtime. The caller
+// configures and closes rt directly. For repeated runs of the same binary, use
+// NewCommand. For core-only Preview 1 modules without a Component Model
+// runtime, use p1.Run with a *wago.Runtime.
+func Run(ctx context.Context, rt *component.Runtime, wasm []byte, opts ...Option) (err error) {
+	if ctx == nil {
+		return errors.New("wasi: nil context")
+	}
+	if rt == nil {
+		return errors.New("wasi: nil runtime")
+	}
 	cfg, err := resolveConfig(nil, opts)
 	if err != nil {
 		return err
@@ -65,26 +73,16 @@ func Run(ctx context.Context, wasm []byte, opts ...Option) (err error) {
 		if len(cfg.componentOpts) != 0 {
 			return errors.New("wasi: component options require a Preview 2 or Preview 3 binary")
 		}
-		return p1.Run(ctx, wasm, cfg.preview1(), cfg.runtimeOpts...)
+		return p1.Run(ctx, rt.Wago(), wasm, cfg.preview1())
 	}
 
 	command, err := findCommandExport(wasm)
 	if err != nil {
 		return err
 	}
-	if cfg.service != nil {
-		return command.run(ctx, cfg.service, wasm, cfg)
-	}
-
-	adaptiveOpts := command.runtimeOptions(nil)
 	// Preparing reuses the component's owned module bytes on Go. TinyGo
 	// copies those modules during compilation and has lower RSS on the direct path.
 	if runtime.Compiler != "tinygo" {
-		rt, rtErr := component.NewRuntime(ctx, cfg.componentRuntimeOptions(adaptiveOpts...)...)
-		if rtErr != nil {
-			return rtErr
-		}
-		defer func() { err = errors.Join(err, rt.Close()) }()
 		compiled, compErr := rt.Compile(ctx, wasm)
 		if compErr != nil {
 			return compErr
@@ -92,12 +90,6 @@ func Run(ctx context.Context, wasm []byte, opts ...Option) (err error) {
 		defer func() { err = errors.Join(err, compiled.Close()) }()
 		return command.run(ctx, compiledService{compiled: compiled}, nil, cfg)
 	}
-
-	rt, err := component.NewRuntime(ctx, cfg.componentRuntimeOptions(adaptiveOpts...)...)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, rt.Close()) }()
 	return command.run(ctx, rt, wasm, cfg)
 }
 

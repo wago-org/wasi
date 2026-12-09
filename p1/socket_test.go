@@ -30,7 +30,7 @@ func TestRunUsesPreopenedTCPSocket(t *testing.T) {
 	listener := openLoopbackListener(t)
 	done := make(chan error, 1)
 	go func() {
-		done <- p1.Run(ctx, tcpCommand, listener.config)
+		done <- p1.Run(ctx, newTestWagoRuntime(t), tcpCommand, listener.config)
 	}()
 	conn, err := socketnet.DialTCP(ctx, netip.AddrPort{}, listener.addr)
 	if err != nil {

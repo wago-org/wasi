@@ -89,7 +89,7 @@ func TestWASISuiteCommands(t *testing.T) {
 	sort.Strings(wasms)
 
 	ctx := context.Background()
-	components, err := component.NewRuntime(ctx)
+	components, err := newTestComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestWASIManifestRejectsMalformedOperations(t *testing.T) {
 }
 
 func TestInteractiveWriteFailsWhenGuestExits(t *testing.T) {
-	components, err := component.NewRuntime(context.Background())
+	components, err := newTestComponentRuntime(t, context.Background())
 	if err != nil {
 		t.Fatal(err)
 		return
@@ -253,7 +253,7 @@ func TestWASISuiteHTTPServices(t *testing.T) {
 	}
 	wasms, _ := filepath.Glob(filepath.Join(dir, "tests", "rust", "testsuite", "wasm32-wasip3", "*.wasm"))
 	sort.Strings(wasms)
-	components, err := component.NewRuntime(context.Background())
+	components, err := newTestComponentRuntime(t, context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +298,7 @@ func TestWASISuiteInteractive(t *testing.T) {
 	}
 	wasms, _ := filepath.Glob(filepath.Join(dir, "tests", "rust", "testsuite", "wasm32-wasip3", "*.wasm"))
 	sort.Strings(wasms)
-	components, err := component.NewRuntime(context.Background())
+	components, err := newTestComponentRuntime(t, context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

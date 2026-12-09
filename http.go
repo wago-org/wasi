@@ -70,40 +70,46 @@ func (h *HTTPHandler) Close() error {
 	return h.closeErr
 }
 
-// NewHTTPHandler serves a Preview 2 or Preview 3 HTTP component using Go's
+// NewHTTPHandler serves a Preview 2 or Preview 3 HTTP component on a
+// caller-owned *component.Runtime (or any component.Service) using Go's
 // net/http. It detects the preview from the component's exports (preferring
-// Preview 3 if both are present), owns its runtime by default (or reuses a
-// shared service via WithComponentService), and creates a fresh instance per
-// request. Host functions and streams supplied here must be concurrency-safe.
-func NewHTTPHandler(ctx context.Context, wasm []byte, opts ...Option) (*HTTPHandler, error) {
+// Preview 3 if both are present) and creates a fresh instance per request.
+// Close releases compiled code without closing rt.
+func NewHTTPHandler(ctx context.Context, rt component.Service, wasm []byte, opts ...Option) (*HTTPHandler, error) {
+	if ctx == nil {
+		return nil, errors.New("wasi: nil context")
+	}
+	if rt == nil {
+		return nil, errors.New("wasi: nil runtime")
+	}
 	cfg, err := resolveConfig(opts, nil)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.service != nil {
-		exports, err := component.InterfaceExports(wasm)
+	if cr, ok := rt.(*component.Runtime); ok {
+		guest, err := NewComponent(ctx, cr, wasm, opts...)
 		if err != nil {
 			return nil, err
 		}
-		name, preview, err := selectHTTPHandlerExport(exports)
+		name, preview, err := selectHTTPHandlerExport(guest.InterfaceExports())
 		if err != nil {
-			return nil, err
+			return nil, errors.Join(err, guest.Close())
 		}
-		cache := component.NewCompileCache()
-		release := func() error { return cache.Close(context.Background()) }
-		compOpts := append([]component.Option{component.WithCompileCache(cache)}, cfg.componentOpts...)
-		cfg.componentOpts = compOpts
-		return newHTTPHandler(cfg.service, wasm, cfg, name, preview, release)
+		return newHTTPHandler(compiledService{compiled: guest.compiled}, nil, cfg, name, preview, guest.Close)
 	}
-	guest, err := NewComponent(ctx, wasm, opts...)
+	exports, err := component.InterfaceExports(wasm)
 	if err != nil {
 		return nil, err
 	}
-	name, preview, err := selectHTTPHandlerExport(guest.InterfaceExports())
+	name, preview, err := selectHTTPHandlerExport(exports)
 	if err != nil {
-		return nil, errors.Join(err, guest.Close())
+		return nil, err
 	}
-	return newHTTPHandler(compiledService{compiled: guest.compiled}, nil, cfg, name, preview, guest.Close)
+	cache := component.NewCompileCache()
+	release := func() error { return cache.Close(context.Background()) }
+	compOpts := append([]component.Option{component.WithCompileCache(cache)}, cfg.componentOpts...)
+	cfg.componentOpts = compOpts
+	return newHTTPHandler(rt, wasm, cfg, name, preview, release)
 }
 
 func selectHTTPHandlerExport(exports []component.InterfaceExport) (string, int, error) {

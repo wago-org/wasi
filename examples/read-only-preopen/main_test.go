@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	component "github.com/wago-org/component-model"
+	"github.com/wago-org/wago"
 	"github.com/wago-org/wasi"
 )
 
@@ -31,7 +33,13 @@ func TestReadOnlyPreopen(t *testing.T) {
 	}
 
 	// The guest detects when the host grants write access by mistake.
-	err := wasi.Run(ctx, command, wasi.WithReadWriteDir(directory, "/data"))
+	wagoRT := wago.NewRuntime()
+	defer wagoRT.Close()
+	rt, err := component.NewRuntime(ctx, wagoRT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = wasi.Run(ctx, rt, command, wasi.WithReadWriteDir(directory, "/data"))
 	if code, ok := wasi.ExitCode(err); !ok || code != 1 {
 		t.Fatalf("writable mount returned %v, want guest exit status 1", err)
 	}
