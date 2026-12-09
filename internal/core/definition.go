@@ -10,7 +10,7 @@ func Definition(id, name, description string, stability wago.Stability, module s
 	return wago.PluginDefinition{
 		ID:          id,
 		Name:        name,
-		Version:     "0.3.2",
+		Version:     "0.4.0",
 		Description: description,
 		Stability:   stability,
 		Compatibility: wago.Compatibility{

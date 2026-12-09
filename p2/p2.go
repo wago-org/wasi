@@ -181,7 +181,7 @@ func Definition() wago.PluginDefinition {
 	return wago.PluginDefinition{
 		ID:          ID,
 		Name:        "WASI Preview 2",
-		Version:     "0.3.2",
+		Version:     "0.4.0",
 		Description: "Experimental WASI 0.2 command host with fail-closed networking.",
 		Stability:   wago.Experimental,
 		Compatibility: wago.Compatibility{
@@ -195,7 +195,7 @@ func Definition() wago.PluginDefinition {
 			Authors:    []string{"The Wago authors"},
 		},
 		Requires: []wago.PluginRequirement{
-			{ID: component.PluginID, Version: "^0.1.7"},
+			{ID: component.PluginID, Version: "^0.2.0"},
 		},
 		Authorities: []wago.AuthorityRequest{{
 			Name:   wago.AuthorityHostArgumentsRead,

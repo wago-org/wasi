@@ -118,9 +118,9 @@ func TestNarrowedHostScopeFailsClosed(t *testing.T) {
 func TestRootBundlesAllProviders(t *testing.T) {
 	definition := wasi.Definition()
 	want := []wago.PluginRequirement{
-		{ID: p1.ID, Version: "^0.3.0"},
-		{ID: p2.ID, Version: "^0.3.0"},
-		{ID: p3.ID, Version: "^0.3.0"},
+		{ID: p1.ID, Version: "^0.4.0"},
+		{ID: p2.ID, Version: "^0.4.0"},
+		{ID: p3.ID, Version: "^0.4.0"},
 	}
 	if !reflect.DeepEqual(definition.Requires, want) {
 		t.Fatalf("root requirements = %#v, want %#v", definition.Requires, want)

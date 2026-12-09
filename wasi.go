@@ -43,7 +43,7 @@ func Definition() wago.PluginDefinition {
 	return wago.PluginDefinition{
 		ID:          ID,
 		Name:        "WASI",
-		Version:     "0.3.2",
+		Version:     "0.4.0",
 		Description: "Experimental bundle of WASI Preview 1, Preview 2 and Preview 3 command hosts.",
 		Stability:   wago.Experimental,
 		Compatibility: wago.Compatibility{
@@ -57,9 +57,9 @@ func Definition() wago.PluginDefinition {
 			Authors:    []string{"The Wago authors"},
 		},
 		Requires: []wago.PluginRequirement{
-			{ID: "github.com/wago-org/wasi/p1", Version: "^0.3.0"},
-			{ID: "github.com/wago-org/wasi/p2", Version: "^0.3.0"},
-			{ID: "github.com/wago-org/wasi/p3", Version: "^0.3.0"},
+			{ID: "github.com/wago-org/wasi/p1", Version: "^0.4.0"},
+			{ID: "github.com/wago-org/wasi/p2", Version: "^0.4.0"},
+			{ID: "github.com/wago-org/wasi/p3", Version: "^0.4.0"},
 		},
 	}
 }
