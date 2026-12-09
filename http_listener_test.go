@@ -25,7 +25,7 @@ func TestHTTPComponentsServeOverTCP(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			handler, err := wasi.PrepareHTTPHandler(ctx, tc.wasm, wasi.CommandConfig{})
+			handler, err := wasi.NewHTTPHandler(ctx, tc.wasm)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -61,9 +61,10 @@ func TestHTTPComponentsServeOverTCP(t *testing.T) {
 				}
 			}()
 
-			transport := wasi.NewHTTPTransport(func(_ context.Context, op wasi.SocketOperation, candidate netip.AddrPort) bool {
-				return op == wasi.TCPConnect && candidate == address
-			}, nil)
+			transport, err := wasi.NewHTTPTransport(wasi.WithTransportTCP(address))
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer transport.CloseIdleConnections()
 			client := http.Client{Transport: transport}
 			for range 2 {

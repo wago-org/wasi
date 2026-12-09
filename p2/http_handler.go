@@ -90,7 +90,7 @@ func NewHTTPHandlerExport(components component.Service, wasm []byte, handler str
 			if err != nil {
 				return errors.Join(err, host.serverRequests.CloseOwned(request))
 			}
-			_, err = in.Invoke(r.Context(), handler, request, response)
+			_, err = in.Call(r.Context(), handler, request, response)
 			return err
 		}, opts...)
 		if out.done != nil {

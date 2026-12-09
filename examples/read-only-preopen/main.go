@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/wago-org/wasi"
 )
@@ -27,16 +26,8 @@ func main() {
 }
 
 func run(ctx context.Context, wasm []byte, directory string) error {
-	hostPath, err := filepath.Abs(directory)
-	if err != nil {
-		return err
-	}
-	return wasi.Run(ctx, wasm, wasi.CommandConfig{
-		Args: []string{"read-only-preopen"},
-		Mounts: []wasi.Preopen{{
-			GuestPath: "/data",
-			HostPath:  hostPath,
-			Read:      true,
-		}},
-	})
+	return wasi.Run(ctx, wasm,
+		wasi.WithArgs("read-only-preopen"),
+		wasi.WithReadOnlyDir(directory, "/data"),
+	)
 }

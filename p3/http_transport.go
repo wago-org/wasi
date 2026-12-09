@@ -163,8 +163,15 @@ func (h *httpHost) sendOption(iface, member string, transport http.RoundTripper)
 			if response.Body == nil {
 				response.Body = http.NoBody
 			}
-			body := &transportBody{ReadCloser: timers.Body(response.Body), cancel: func() { stopWrite(); cancel() }}
-			context.AfterFunc(requestCtx, func() { _ = body.Close() })
+			var stopAfter func() bool
+			body := &transportBody{ReadCloser: timers.Body(response.Body), cancel: func() {
+				if stopAfter != nil {
+					stopAfter()
+				}
+				stopWrite()
+				cancel()
+			}}
+			stopAfter = context.AfterFunc(requestCtx, func() { _ = body.Close() })
 			response.Body = body
 			if err := call.Post(func() error {
 				transmitted = true
@@ -254,7 +261,7 @@ func (h *httpHost) writeContent(call component.HostCall, content *httpContent, p
 }
 
 func (h *httpHost) consume(call component.HostCall, result *component.FutureReader, content *httpContent, received *http.Response, trailers func() http.Header) ([]component.Value, error) {
-	if !call.CanPost() {
+	cleanupOnErr := func() {
 		if received != nil {
 			_ = received.Body.Close()
 		}
@@ -262,15 +269,21 @@ func (h *httpHost) consume(call component.HostCall, result *component.FutureRead
 			content.reject(httpError(wasihttp.ConfigurationError))
 		}
 		result.Close()
+	}
+	if !call.CanPost() {
+		cleanupOnErr()
 		return nil, errors.New("wasi p3: HTTP body consumption requires an asynchronous export")
 	}
 	resolve := h.t.Resolver()
 	future, completion, err := call.Instance.NewFutureWithResolver(resolve(*h.trailers.TypeIndex), resolve)
 	if err != nil {
+		cleanupOnErr()
 		return nil, err
 	}
 	writer, body, err := call.Instance.NewStream(component.PrimitiveDesc{Prim: "u8"})
 	if err != nil {
+		future.Close()
+		cleanupOnErr()
 		return nil, err
 	}
 	finish := func(out component.ResultValue) {

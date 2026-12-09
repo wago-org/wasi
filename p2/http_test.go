@@ -48,7 +48,7 @@ func TestComponentSendsHTTPRequest(t *testing.T) {
 			}
 			defer rt.Close()
 			err = p2.WithInstance(ctx, rt, p2HTTP, p2.Config{HTTPTransport: test.transport}, func(in *component.Instance) error {
-				results, err := in.Invoke(ctx, "exercise")
+				results, err := in.Call(ctx, "exercise")
 				if err != nil {
 					return err
 				}

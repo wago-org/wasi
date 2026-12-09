@@ -231,9 +231,14 @@ func Provider() wago.PluginProvider {
 	}
 }
 
+const maxConfigBytes = 256 << 10
+
 func validateConfig(raw json.RawMessage) error {
 	if len(raw) == 0 {
 		raw = json.RawMessage(`{}`)
+	}
+	if len(raw) > maxConfigBytes {
+		return fmt.Errorf("wasi p2: config exceeds %d bytes", maxConfigBytes)
 	}
 	if !utf8.Valid(raw) {
 		return fmt.Errorf("wasi p2: config is not valid UTF-8")
@@ -962,7 +967,11 @@ func instanceOptions(cfg Config, lazy bool) []component.Option {
 			s.stdinMu.Unlock()
 			return s.streamFailure(io.EOF)
 		}
-		buf := make([]byte, int(n))
+		readCap := n
+		if readCap > inputBufferSize {
+			readCap = inputBufferSize
+		}
+		buf := make([]byte, int(readCap))
 		got, err := s.readStdinLocked(buf)
 		s.stdinMu.Unlock()
 		if errors.Is(err, ErrWouldBlock) {
@@ -979,14 +988,19 @@ func instanceOptions(cfg Config, lazy bool) []component.Option {
 				retryDelay := time.Millisecond
 				for {
 					s.stdinMu.Lock()
+					needWait := !s.stdinBuffered && s.stdinReadError == nil
+					s.stdinMu.Unlock()
 					var err error
-					if !s.stdinBuffered && s.stdinReadError == nil {
+					if needWait {
 						err = s.stdin.WaitReadable(ctx)
 						if err != nil && ctx.Err() == nil {
-							s.stdinReadError = io.EOF
+							s.stdinMu.Lock()
+							if s.stdinReadError == nil {
+								s.stdinReadError = io.EOF
+							}
+							s.stdinMu.Unlock()
 						}
 					}
-					s.stdinMu.Unlock()
 					if err != nil {
 						if canceled := ctx.Err(); canceled != nil {
 							return nil, canceled
@@ -1336,8 +1350,8 @@ func instanceOptions(cfg Config, lazy bool) []component.Option {
 		opts = append(opts, host.serverOptions()...)
 	} else {
 		opts = append(opts, component.WithInterfaceOptions("wasi:http/", func() []component.Option {
-			_, imports := httpOptions(s, fs, cfg.HTTPTransport)
-			return imports
+			host, imports := httpOptions(s, fs, cfg.HTTPTransport)
+			return append(imports, host.serverOptions()...)
 		}))
 	}
 	addOptions("wasi:cli/terminal-", func() []component.Option {
@@ -1388,22 +1402,28 @@ type importSignature struct {
 // Preview 2 import types are fixed by WIT. Share their descriptors across
 // instances while binding a fresh Go callback for each instance's state.
 var importSignatures = struct {
-	sync.Mutex
+	sync.RWMutex
 	values map[importSignatureKey]importSignature
 }{values: make(map[importSignatureKey]importSignature)}
 
 func custom(iface, name string, fn component.HostFunc, build func(*component.TypeTable) component.FuncDesc) component.Option {
 	recordSurface(iface, name)
 	key := importSignatureKey{iface: iface, name: name}
-	importSignatures.Lock()
+	importSignatures.RLock()
 	signature, ok := importSignatures.values[key]
+	importSignatures.RUnlock()
 	if !ok {
 		t := component.NewTypeTable()
 		desc := build(t)
 		signature = importSignature{desc: desc, resolve: t.Resolver()}
-		importSignatures.values[key] = signature
+		importSignatures.Lock()
+		if existing, exists := importSignatures.values[key]; exists {
+			signature = existing
+		} else {
+			importSignatures.values[key] = signature
+		}
+		importSignatures.Unlock()
 	}
-	importSignatures.Unlock()
 	return component.WithImportCustom(iface, name, fn, signature.desc, signature.resolve)
 }
 

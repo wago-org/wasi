@@ -23,19 +23,21 @@ func TestAssemblyScriptPreview2Commands(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		wasm []byte
-		cfg  wasi.CommandConfig
+		opts []wasi.Option
 	}{
 		{
 			name: "arguments",
 			wasm: assemblyScriptArgs,
-			cfg:  wasi.CommandConfig{Args: []string{"command", "first", `the "second" arg`, "3"}},
+			opts: []wasi.Option{wasi.WithArgs("command", "first", `the "second" arg`, "3")},
 		},
 		{
 			name: "environment",
 			wasm: assemblyScriptEnv,
-			cfg: wasi.CommandConfig{
-				Args: []string{"command"},
-				Env:  []string{"a=text", `b=escap " ing`, "c=new\nline"},
+			opts: []wasi.Option{
+				wasi.WithArgs("command"),
+				wasi.WithEnv("a", "text"),
+				wasi.WithEnv("b", `escap " ing`),
+				wasi.WithEnv("c", "new\nline"),
 			},
 		},
 	} {
@@ -47,7 +49,7 @@ func TestAssemblyScriptPreview2Commands(t *testing.T) {
 			}
 			defer command.Close()
 			for range 2 {
-				if err := command.Run(ctx, test.cfg); err != nil {
+				if err := command.Run(ctx, test.opts...); err != nil {
 					t.Fatal(err)
 				}
 			}

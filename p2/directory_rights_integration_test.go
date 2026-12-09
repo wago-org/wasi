@@ -46,7 +46,7 @@ func TestComponentDirectoryMutationRights(t *testing.T) {
 				HostPath: root, GuestPath: "/", Read: true, Write: tc.write, MutateDirectory: tc.mutate,
 			}}}
 			err := p2.WithInstance(ctx, rt, directoryRightsComponent, cfg, func(in *component.Instance) error {
-				status, err := component.OneResult[uint32](in.Invoke(ctx, tc.export, tc.flags))
+				status, err := component.Call[uint32](ctx, in, tc.export, tc.flags)
 				if err != nil {
 					return err
 				}

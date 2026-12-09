@@ -5,15 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/netip"
 	"runtime"
-	"time"
 
 	component "github.com/wago-org/component-model"
 	"github.com/wago-org/wago"
-	"github.com/wago-org/wasi/internal/core"
 	"github.com/wago-org/wasi/internal/wasiiface"
 	"github.com/wago-org/wasi/p1"
 	"github.com/wago-org/wasi/p2"
@@ -48,85 +43,62 @@ type Preview1Limits struct {
 	MaxSubscriptionsPerPoll uint32
 }
 
-// CommandConfig supplies Go I/O and guest values to Run. Args includes argv[0].
-// Env contains explicit KEY=VALUE entries. Mounts grant filesystem access.
-type CommandConfig struct {
-	Stdin          io.Reader
-	Stdout, Stderr io.Writer
-	Args, Env      []string
-	Mounts         []Preopen
-	// WallClock supplies the guest's realtime clock. Nil uses time.Now.
-	WallClock func() time.Time
-	// Random supplies guest randomness. Nil uses crypto/rand.Reader.
-	Random io.Reader
-	// SocketOpeners explicitly supply Preview 1 socket descriptors.
-	SocketOpeners []p1.SocketOpener
-	// SocketHandles supplies owned Preview 1 native handles after SocketOpeners.
-	SocketHandles  []p1.SocketHandleOpener
-	Preview1Limits Preview1Limits
-	// Limits applies to Preview 2 and Preview 3.
-	Limits Limits
-	// InitialCWD, LookupIP, and SocketPolicy apply to component commands.
-	InitialCWD   string
-	LookupIP     func(context.Context, string) ([]netip.Addr, error)
-	SocketPolicy SocketPolicy
-	// Timezone supplies the optional component timezone interface.
-	Timezone *time.Location
-	// HTTPTransport enables HTTP requests for Preview 2 and Preview 3.
-	HTTPTransport http.RoundTripper
-	// HTTPNext handles the upstream wasi:http/handler import of Preview 3 middleware.
-	HTTPNext http.RoundTripper
-}
-
 // WithInstance opens a component with access to its imported Preview 2 and
-// Preview 3 interfaces. The callback owns the use of the instance until it
-// returns, and options can add application-specific imports.
-func WithInstance(ctx context.Context, components component.Service, wasm []byte, cfg CommandConfig, fn func(*component.Instance) error, opts ...component.Option) error {
-	return p3.WithInstance(ctx, components, wasm, cfg.preview3(), fn, opts...)
+// Preview 3 WASI interfaces. The callback owns the instance until it returns.
+func WithInstance(ctx context.Context, components component.Service, wasm []byte, fn func(*component.Instance) error, opts ...Option) error {
+	cfg, err := resolveConfig(nil, opts)
+	if err != nil {
+		return err
+	}
+	return p3.WithInstance(ctx, components, wasm, cfg.preview3(), fn, cfg.componentOpts...)
 }
 
-// Run executes a WASI command, choosing its preview from the binary. It closes
-// all guest instances and runtime state before returning. Use RunComponent to
-// reuse a component runtime and a preview's own package for specific limits.
-func Run(ctx context.Context, wasm []byte, cfg CommandConfig, opts ...wago.RuntimeOption) (err error) {
+// Run executes a WASI command (Preview 1, Preview 2, or Preview 3, detected
+// automatically from wasm) and closes all runtime state before returning.
+// For repeated runs of the same binary, use NewCommand.
+func Run(ctx context.Context, wasm []byte, opts ...Option) (err error) {
+	cfg, err := resolveConfig(nil, opts)
+	if err != nil {
+		return err
+	}
 	if isPreview1Module(wasm) {
-		return p1.Run(ctx, wasm, cfg.preview1(), opts...)
+		if len(cfg.componentOpts) != 0 {
+			return errors.New("wasi: component options require a Preview 2 or Preview 3 binary")
+		}
+		return p1.Run(ctx, wasm, cfg.preview1(), cfg.runtimeOpts...)
 	}
 
 	command, err := findCommandExport(wasm)
 	if err != nil {
 		return err
 	}
-	opts = command.runtimeOptions(opts)
+	if cfg.service != nil {
+		return command.run(ctx, cfg.service, wasm, cfg)
+	}
+
+	adaptiveOpts := command.runtimeOptions(nil)
 	// Preparing reuses the component's owned module bytes on Go. TinyGo
 	// copies those modules during compilation and has lower RSS on the direct path.
 	if runtime.Compiler != "tinygo" {
-		prepared, prepareErr := NewComponent(ctx, wasm, opts...)
-		if prepareErr != nil {
-			return prepareErr
+		rt, rtErr := component.NewRuntime(ctx, cfg.componentRuntimeOptions(adaptiveOpts...)...)
+		if rtErr != nil {
+			return rtErr
 		}
-		defer func() { err = errors.Join(err, prepared.Close()) }()
-		return prepared.withPrepared(ctx, func(s preparedService) error {
-			return command.run(ctx, s, nil, cfg)
-		})
+		defer func() { err = errors.Join(err, rt.Close()) }()
+		compiled, compErr := rt.Compile(ctx, wasm)
+		if compErr != nil {
+			return compErr
+		}
+		defer func() { err = errors.Join(err, compiled.Close()) }()
+		return command.run(ctx, compiledService{compiled: compiled}, nil, cfg)
 	}
 
-	rt, err := component.NewRuntime(ctx, opts...)
+	rt, err := component.NewRuntime(ctx, cfg.componentRuntimeOptions(adaptiveOpts...)...)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, rt.Close()) }()
 	return command.run(ctx, rt, wasm, cfg)
-}
-
-// RunComponent runs a WASI 0.2 or 0.3 command using an existing component
-// runtime. Supply a compile cache to reuse compiled code across calls.
-func RunComponent(ctx context.Context, components component.Service, wasm []byte, cfg CommandConfig, opts ...component.Option) error {
-	command, err := findCommandExport(wasm)
-	if err != nil {
-		return err
-	}
-	return command.run(ctx, components, wasm, cfg, opts...)
 }
 
 // ExitCode reports a WASI command's status across all three previews. A nil
@@ -196,57 +168,13 @@ func selectCommandExport(exports []component.InterfaceExport) (commandExport, er
 	return commandExport{}, errors.New("wasi: component has no WASI command export")
 }
 
-func (c commandExport) run(ctx context.Context, components component.Service, wasm []byte, cfg CommandConfig, opts ...component.Option) error {
+func (c commandExport) run(ctx context.Context, components component.Service, wasm []byte, cfg runConfig) error {
 	if c.preview == 2 {
-		return p2.RunExport(ctx, components, wasm, c.name, cfg.preview2(), opts...)
+		return p2.RunExport(ctx, components, wasm, c.name, cfg.preview2(), cfg.componentOpts...)
 	}
-	return p3.RunExport(ctx, components, wasm, c.name, cfg.preview3(), opts...)
+	return p3.RunExport(ctx, components, wasm, c.name, cfg.preview3(), cfg.componentOpts...)
 }
 
 func isPreview1Module(wasm []byte) bool {
 	return bytes.HasPrefix(wasm, []byte("\x00asm\x01\x00\x00\x00"))
-}
-
-func (cfg CommandConfig) preview1() p1.Config {
-	var clocks ClockSource
-	if cfg.WallClock != nil {
-		clocks = core.NewSystemClock(cfg.WallClock)
-	}
-	return p1.Config{
-		Stdin: cfg.Stdin, Stdout: cfg.Stdout, Stderr: cfg.Stderr,
-		Args: cfg.Args, Env: cfg.Env, Mounts: cfg.Mounts, Sockets: cfg.SocketOpeners, SocketHandles: cfg.SocketHandles,
-		Clocks: clocks, Rand: cfg.Random,
-		MaxOpenFiles: cfg.Preview1Limits.MaxOpenFiles, MaxIOVecs: cfg.Preview1Limits.MaxIOVecs,
-		MaxSubscriptionsPerPoll: cfg.Preview1Limits.MaxSubscriptionsPerPoll,
-	}
-}
-
-func (cfg CommandConfig) componentMounts() []p2.Preopen {
-	if len(cfg.Mounts) == 0 {
-		return nil
-	}
-	mounts := make([]p2.Preopen, len(cfg.Mounts))
-	for i, mount := range cfg.Mounts {
-		mounts[i] = p2.Preopen(mount)
-	}
-	return mounts
-}
-
-func (cfg CommandConfig) preview2() p2.Config {
-	return p2.Config{
-		Stdin: p2.NewInputStream(cfg.Stdin), Stdout: p2.NewOutputStream(cfg.Stdout), Stderr: p2.NewOutputStream(cfg.Stderr),
-		Args: cfg.Args, Env: cfg.Env, Mounts: cfg.componentMounts(), Limits: cfg.Limits,
-		WallClock: cfg.WallClock, Random: cfg.Random,
-		InitialCWD: cfg.InitialCWD, LookupIP: cfg.LookupIP, SocketPolicy: cfg.SocketPolicy, HTTPTransport: cfg.HTTPTransport, Timezone: cfg.Timezone,
-	}
-}
-
-func (cfg CommandConfig) preview3() p3.Config {
-	return p3.Config{
-		Stdin: cfg.Stdin, Stdout: cfg.Stdout, Stderr: cfg.Stderr,
-		Args: cfg.Args, Env: cfg.Env, Mounts: cfg.componentMounts(), Limits: cfg.Limits,
-		WallClock: cfg.WallClock, Random: cfg.Random,
-		InitialCWD: cfg.InitialCWD, LookupIP: cfg.LookupIP, SocketPolicy: cfg.SocketPolicy, HTTPTransport: cfg.HTTPTransport, Timezone: cfg.Timezone,
-		HTTPNext: cfg.HTTPNext,
-	}
 }

@@ -405,7 +405,11 @@ func (s *filesystemState) readStream(rep uint32, length uint64) ([]component.Val
 		length = s.limits.ioLimit()
 	}
 	if stream.input != nil {
-		buf := make([]byte, int(length))
+		readLen := length
+		if readLen > inputBufferSize {
+			readLen = inputBufferSize
+		}
+		buf := make([]byte, int(readLen))
 		n, err := stream.input.TryRead(buf)
 		if err != nil && n == 0 && !errors.Is(err, ErrWouldBlock) {
 			return nil, err
@@ -419,6 +423,10 @@ func (s *filesystemState) readStream(rep uint32, length uint64) ([]component.Val
 	}
 	if length == 0 {
 		return []component.Value{component.ResultValue{Payload: []byte{}}}, nil
+	}
+	const maxFileReadChunk = 1 << 20
+	if length > maxFileReadChunk {
+		length = maxFileReadChunk
 	}
 	buf := make([]byte, int(length))
 	n, err := stream.position.ReadAt(stream.file, buf, stream.pos)

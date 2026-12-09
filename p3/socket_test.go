@@ -184,7 +184,7 @@ func TestLookupSharesNetworkBudget(t *testing.T) {
 		if !budget.reserve() {
 			t.Fatal("could not reserve the only network slot")
 		}
-		got, err := in.Invoke(ctx, "resolve-addresses", "example.test")
+		got, err := in.Call(ctx, "resolve-addresses", "example.test")
 		if err != nil {
 			return err
 		}
@@ -192,7 +192,7 @@ func TestLookupSharesNetworkBudget(t *testing.T) {
 			t.Fatalf("lookup with a full budget = %v, resolver calls = %d", got, calls)
 		}
 		budget.release()
-		got, err = in.Invoke(ctx, "resolve-addresses", "example.test")
+		got, err = in.Call(ctx, "resolve-addresses", "example.test")
 		if err != nil {
 			return err
 		}

@@ -65,10 +65,19 @@ func (d *RequestDeadlines) EndConnect(err error) error {
 		return err
 	}
 	d.stopConnect()
+	if err != nil {
+		cause := context.Cause(d.ctx)
+		d.cancel(nil)
+		if errors.Is(cause, errConnectTimeout) {
+			return cause
+		}
+		return err
+	}
 	if cause := context.Cause(d.ctx); errors.Is(cause, errConnectTimeout) {
+		d.cancel(nil)
 		return cause
 	}
-	return err
+	return nil
 }
 
 func (d *RequestDeadlines) Body(body io.ReadCloser) io.ReadCloser {
@@ -87,7 +96,12 @@ type deadlineBody struct {
 }
 
 func (b *deadlineBody) Close() error {
-	b.closeOnce.Do(func() { b.closeErr = b.ReadCloser.Close() })
+	b.closeOnce.Do(func() {
+		b.closeErr = b.ReadCloser.Close()
+		if b.deadlines != nil {
+			b.deadlines.cancel(nil)
+		}
+	})
 	return b.closeErr
 }
 

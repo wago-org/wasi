@@ -2,7 +2,9 @@ package p3
 
 import (
 	"context"
+	"fmt"
 	"math"
+	"sync/atomic"
 	"time"
 
 	component "github.com/wago-org/component-model"
@@ -29,7 +31,12 @@ func systemClockOptions(wall func() time.Time) []component.Option {
 	}
 }
 
-func monotonicClockOptions() []component.Option {
+func monotonicClockOptions(maxTimers uint32) []component.Option {
+	if maxTimers == 0 {
+		maxTimers = 1024
+	}
+	var activeTimers atomic.Int64
+	limit := int64(maxTimers)
 	base := time.Now()
 	mono := func() uint64 { return uint64(time.Since(base)) }
 	monoNow := func(context.Context, []component.Value) ([]component.Value, error) {
@@ -49,8 +56,8 @@ func monotonicClockOptions() []component.Option {
 	return []component.Option{
 		importFunc(t, monotonicClockInterface+version, "now", nil, u64, monoNow),
 		importFunc(t, monotonicClockInterface+version, "get-resolution", nil, u64, constant(uint64(1))),
-		clockWaitOption("wait-for", func(nanos uint64) uint64 { return nanos }, waitSignature, t.Resolver()),
-		clockWaitOption("wait-until", until, waitSignature, t.Resolver()),
+		clockWaitOption("wait-for", func(nanos uint64) uint64 { return nanos }, waitSignature, t.Resolver(), &activeTimers, limit),
+		clockWaitOption("wait-until", until, waitSignature, t.Resolver(), &activeTimers, limit),
 	}
 }
 
@@ -94,7 +101,7 @@ func timezoneOptions(location *time.Location) []component.Option {
 	}
 }
 
-func clockWaitOption(name string, duration func(uint64) uint64, signature component.FuncDesc, resolve component.Resolver) component.Option {
+func clockWaitOption(name string, duration func(uint64) uint64, signature component.FuncDesc, resolve component.Resolver, active *atomic.Int64, limit int64) component.Option {
 	syncWait := func(ctx context.Context, args []component.Value) ([]component.Value, error) {
 		return nil, waitForClock(ctx, duration(args[0].(uint64)))
 	}
@@ -109,12 +116,17 @@ func clockWaitOption(name string, duration func(uint64) uint64, signature compon
 			}
 			return call.Resolve(nil)
 		}
+		if active.Add(1) > limit {
+			active.Add(-1)
+			return fmt.Errorf("wasi p3: concurrent clock wait limit (%d) exceeded", limit)
+		}
 		ctx, cancel := context.WithCancel(ctx)
 		call.OnCancel(func() {
 			cancel()
 			_ = call.ResolveCancelled()
 		})
 		go func() {
+			defer active.Add(-1)
 			defer cancel()
 			if waitForClock(ctx, nanos) == nil {
 				_ = call.Resolve(nil)
